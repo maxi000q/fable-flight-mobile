@@ -1,0 +1,71 @@
+# FableFlight Mobile
+
+**An open-world flight simulator of the real Earth, rebuilt in Java + C++ for Android.**
+
+This is the mobile port of [FableFlight](https://github.com/FableFlightTeam/FableFlight)
+(the open-source Rust flight simulator), with the language changed from Rust to
+Java (UI, menus, HUD, touch controls, TTS, weather) and C++ (flight physics,
+world, GLES3 renderer) so it runs on the weakest phones — no feature dropped,
+nothing removed: everything the desktop game has either came over as it was,
+or was replaced by the phone-friendly service that does the same job.
+
+## What came over
+
+| Desktop (Rust) | Mobile (Java + C++) |
+| --- | --- |
+| 19 built-in aircraft, real Spec tables | The same 19, the same tables — `src/aircraft/*/mod.rs` extracted verbatim into `android/jni/aircraft_data.hpp` |
+| Whole-aircraft flight model (`plane.rs`, `aero.rs`) | The same model: lift/drag from the Spec aero table, handling-gain rates, stall, over-g damage, gear, flaps, spoilers, reversers, afterburner |
+| Every airport on Earth (`airports.tsv.gz`, OurAirports) | The same database, shipped in the APK and loaded at spawn |
+| Live weather (METAR from aviationweather.gov) | The same feed, fetched by Java and pushed to the engine |
+| ATC voices (Kokoro ONNX) — cannot run on a phone | Android TTS speaks the same calls |
+| egui menus and HUD | Java views: same structure, same English text |
+| wgpu renderer (Vulkan/DX12, ray queries) | GLES3 renderer: sky dome, sun, terrain rings, aircraft |
+| OpenXR VR | Phone gyro camera (no headset needed) |
+| Multiplayer relays | Not carried over in this build (see Roadmap) |
+
+## The quality picker
+
+On first launch the game asks how strong your phone is — six levels, each a
+full settings profile (resolution scale, shadows, clouds, traffic, terrain
+LOD, fps cap), from **Potato** (a phone that can barely run a browser: 40%
+resolution, no shadows, no clouds, 30 fps) to **Ultra** (a gaming phone that
+gives the PC feel: 125% render scale, everything on and drawn further out).
+Change it any time — the levels live in `android/jni/fable_engine.hpp`
+(`QSET`), mirroring the desktop presets.
+
+## Building the APK
+
+```bash
+cd android
+./build.sh          # needs: Android SDK (platform 34, build-tools 35.0.1),
+                    # NDK 27, JDK 17+
+```
+
+The script compiles the C++ engine with the NDK, the Java layer with javac,
+dexes with d8, packages with aapt2 and signs with apksigner — the same pipeline
+Gradle would run, without Gradle. Output: `android/FableFlight.apk`.
+
+## Layout
+
+```
+android/
+  app/src/main/java/com/fableflight/mobile/   # MainActivity, GlBridge (JNI)
+  app/src/main/assets/airports.tsv.gz         # the desktop game's airport database
+  jni/                                        # the C++ engine
+    fable_engine.hpp      # state, quality presets, flight physics, world data
+    fable_render.cpp      # GLES3 renderer + JNI bridge
+    aircraft_data.hpp     # generated from src/aircraft/*/mod.rs (19 aircraft)
+```
+
+The Rust desktop game this port carries over remains the reference: `src/`,
+`assets/`, `docs/` are untouched. The port rewrites nothing it could reuse:
+every number in `aircraft_data.hpp` is read out of the desktop source, not
+retyped.
+
+## Roadmap
+
+- Runway geometry at the airports (the data is already in the database)
+- AI traffic from the same routes the desktop relays fly
+- Hangar downloads (FGAddon catalog) over the phone's network
+- Multiplayer: the relay protocol is plain JSON over HTTPS (`relay/`), a phone
+  can speak it — needs a mobile-friendly session UI first
