@@ -156,7 +156,6 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             final String note = QUALITY_NOTES[i];
             b.setOnClickListener(v -> {
                 prefs.edit().putInt("quality", q).apply();
-                GlBridge.nativeSetQuality(q);
                 Toast.makeText(this, "Quality: " + QUALITY_NAMES[q], Toast.LENGTH_SHORT).show();
                 // next: pick an aircraft
                 setContentView(buildAircraftPicker());
@@ -178,13 +177,33 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     }
 
     // ---------------------------------------------------------------- aircraft picker
+    // the 19 aircraft, from src/aircraft/*/mod.rs (the same names and
+    // blurbs the desktop game shows; the native side holds the numbers)
+    static final String[][] AIRCRAFT = {
+        {"Cessna 172RG", "Four-seat single, 180 hp, retractable gear. Forgiving and slow: 125 kt flat out."},
+        {"Robin DR 400/180", "French four-seat wooden tourer and glider tug, 180 hp, fixed gear."},
+        {"Piper PA-28-181 Archer III", "Four-seat low-wing tourer and trainer, 180 hp, fixed gear."},
+        {"Beechcraft A36 Bonanza", "Six-seat single, 300 hp, retractable gear. 170 kt cruise."},
+        {"Boeing 747-400", "Four-engine wide-body airliner, 290 t. Mach 0.85 cruise, 150 kt approach."},
+        {"Lockheed C-130H Hercules", "Four-engine turboprop military transport, 70 t. 280 kt cruise."},
+        {"F/A-18C Hornet", "Twin-engine carrier fighter, 15.5 t. Afterburner, 135 kt approach."},
+        {"F-4E Phantom II", "Twin-engine two-seat fighter, 17 t. Afterburner, 150 kt approach."},
+        {"F-22A Raptor", "Twin-engine stealth fighter, 25 t. Afterburner, 145 kt approach."},
+        {"B-2A Spirit", "Four-engine flying-wing stealth bomber, 110 t. 145 kt approach."},
+        {"SpaceX Starship", "Two-stage rocket, 121 m and 5,000 t on the pad. Throttle up to lift off."},
+        {"Concorde", "Four-engine supersonic airliner, 137 t. Mach 2 at 55,000 ft with reheat."},
+        {"SR-71A Blackbird", "Two-seat Mach 3 reconnaissance aircraft, 50 t. Cruises in afterburner."},
+        {"X-15", "Rocket research aircraft, 15 t, dropped from a B-52. 85 s of propellant."},
+        {"Gulfstream G650", "Twin-engine long-range business jet, 36 t. Mach 0.90 cruise."},
+        {"Airbus A350-900", "Long-range twin-aisle airliner, 220 t. Mach 0.85 cruise, 140 kt approach."},
+        {"Airbus A320neo", "Short-haul single-aisle airliner, 70 t. Mach 0.78 cruise, 135 kt approach."},
+        {"Airbus A380-800", "Double-deck four-engine airliner, 450 t. Mach 0.85 cruise, 150 kt approach."},
+        {"Airbus H145", "Light twin-engine helicopter: five-bladed rotor, Fenestron. The throttle is the collective."},
+    };
+
     View buildAircraftPicker() {
-        int n = GlBridge.nativeAircraftCount();
         List<String[]> list = new ArrayList<>();
-        for (int i = 0; i < n; i++) {
-            String[] parts = GlBridge.nativeAircraftInfo(i).split("\\|", 3);
-            if (parts.length == 3) list.add(parts);
-        }
+        for (String[] a : AIRCRAFT) list.add(a);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackgroundColor(0xFF0F131A);
@@ -238,22 +257,27 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         Renderer(int ac) { this.ac = ac; }
 
         @Override public void onSurfaceCreated(GL10 unused, EGLConfig cfg) {
-            GlBridge.nativeInit(ac);
-            GlBridge.nativeSetQuality(prefs.getInt("quality", 2));
-            // spawn: San Francisco, on final for runway 28L, or wherever the user left off
+            if (!GlBridge.init(ac)) {
+                // native side failed to load: show the picker again, not a crash
+                ui.post(() -> Toast.makeText(MainActivity.this,
+                    "Engine unavailable on this device", Toast.LENGTH_LONG).show());
+                return;
+            }
+            GlBridge.setQuality(prefs.getInt("quality", 2));
+            // spawn on the runway at KSFO (or wherever the player last was):
+            // wheels on the ground, engine off, brakes set — never a mid-air drop
             double la = Double.longBitsToDouble(prefs.getLong("lat", Double.doubleToRawLongBits(37.6188)));
             double lo = Double.longBitsToDouble(prefs.getLong("lon", Double.doubleToRawLongBits(-122.3709)));
             double hd = Double.longBitsToDouble(prefs.getLong("hdg", Double.doubleToRawLongBits(70.0)));
-            double al = Double.longBitsToDouble(prefs.getLong("alt", Double.doubleToRawLongBits(300.0)));
-            GlBridge.nativeSpawnAt(la, lo, hd, al);
-            GlBridge.nativeSetControls(0, 0, 0, 0.3);
+            GlBridge.spawnAt(la, lo, hd, 2.0);      // 2 m over the terrain: on the wheels
+            GlBridge.setControls(0, 0, 0, 0);
             fetchMetar(la, lo);
             loadAirports();
-            atcSay("Fable flight. Welcome aboard. Nearest airport information follows.");
+            atcSay("Fable flight. Welcome aboard.");
         }
 
         @Override public void onSurfaceChanged(GL10 unused, int w, int h) {
-            GlBridge.nativeResize(w, h);
+            GlBridge.resize(w, h);
         }
 
         @Override public void onDrawFrame(GL10 unused) {
@@ -261,8 +285,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             double dt = last == 0 ? 0.016 : (now - last) / 1e9;
             last = now;
             dt = Math.min(dt, 0.05);   // clamp after a pause
-            GlBridge.nativeSetControls(tPitch, tRoll, tYaw, tThrottle);
-            GlBridge.nativeRender(dt);
+            GlBridge.setControls(tPitch, tRoll, tYaw, tThrottle);
+            GlBridge.render(dt);
             if (now - lastHudUpdate > 100_000_000L) {
                 lastHudUpdate = now;
                 readState();
@@ -272,7 +296,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     }
 
     void readState() {
-        double[] s = GlBridge.nativeState();
+        double[] s = GlBridge.state();
         if (s == null || s.length < 28) return;
         ias = s[0]; tas = s[1]; alt = s[2]; agl = s[3]; vs = s[4]; hdg = s[5];
         gLoad = s[8]; mach = s[9]; fuelFrac = s[11]; stall = s[12];
@@ -394,7 +418,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                 parseMetar(raw);
             } catch (Exception e) {
                 // offline: calm
-                GlBridge.nativeSetWeather(0, 0, 0, 99999, 15, 8, 101325);
+                GlBridge.setWeather(0, 0, 0, 99999, 15, 8, 101325);
             }
         });
     }
@@ -411,7 +435,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         try {
             org.json.JSONArray arr = new org.json.JSONArray(json);
             if (arr.length() == 0) {
-                GlBridge.nativeSetWeather(0, 0, 0, 99999, 15, 8, 101325);
+                GlBridge.setWeather(0, 0, 0, 99999, 15, 8, 101325);
                 return;
             }
             org.json.JSONObject m = arr.getJSONObject(0);
@@ -422,7 +446,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             double temp = m.optDouble("temp", 15);
             double dew = m.optDouble("dewp", 8);
             double altim = m.optDouble("altim", 1013) * 33.8639;   // inHg -> Pa
-            GlBridge.nativeSetWeather(wdir, wspd, gust, vis, temp, dew, altim);
+            GlBridge.setWeather(wdir, wspd, gust, vis, temp, dew, altim);
             String raw = m.optString("rawId", "");
             ui.post(() -> atcSay("Weather: wind " + (int) wspd + " knots at " + (int) wdir
                     + " degrees, visibility " + (int) (vis / 1000) + " kilometres"));
@@ -474,7 +498,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     laArr[i] = lats.get(i); loArr[i] = lons.get(i); lgArr[i] = longest.get(i);
                     kdArr[i] = kinds.get(i); rwArr[i] = rwys.get(i);
                 }
-                GlBridge.nativeAddAirports(idArr, nmArr, laArr, loArr, kdArr, rwArr, lgArr);
+                GlBridge.addAirports(idArr, nmArr, laArr, loArr, kdArr, rwArr, lgArr);
             } catch (Exception e) {
                 android.util.Log.w(TAG, "airport db: " + e);
             }

@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <mutex>
 #include <chrono>
 #include <algorithm>
 using std::max; using std::min;
@@ -125,6 +126,8 @@ struct Game {
   int frames = 0; double fps = 0;
   int vw = 0, vh = 0;
   double start_elev = 0;          // ground elevation at spawn
+  std::mutex db_mutex;            // airports: loaded on a worker, read on the GL thread
+  volatile int grid_built = 0;    // set when the nearest-grid matches the airports
 };
 static Game g;
 
@@ -270,8 +273,7 @@ static void physics(Plane& p, double dt) {
   F = F + up * -1 * m * G0;
 
   // ---- rotation: handling gains (the desktop model)
-  double q_ref = 11000.0;
-  double auth = clampd(qbar / q_ref, 0.0, 3.0) * (s->cl_a / 5.0);
+  double auth = clampd(qbar / s->q_ref, 0.0, 3.0) * (s->cl_a / 5.0);
   double roll_rate = p.roll_in * 2.2 * auth;
   double pitch_rate = (p.pitch_in * 1.1 + (s->alpha_trim - alpha) * 0.55) * auth;
   double yaw_rate = (p.yaw_in * 0.7 - beta * 0.45) * auth;
@@ -357,15 +359,15 @@ static void find_nearest() {
   if (g.airports.empty()) return;
   const Plane& p = g.plane;
   int best = -1; double bd = 1e18;
-  // coarse grid over the airports
+  // coarse grid over the airports (rebuilt after a bulk load resets grid_built)
   static std::unordered_map<int64_t, std::vector<int>> grid;
-  static int built = 0;
-  if (!built) {
+  if (!g.grid_built) {
+    grid.clear();
     for (size_t i = 0; i < g.airports.size(); i++) {
       int64_t key = (int64_t)floor(g.airports[i].lat) * 100000 + (int64_t)floor(g.airports[i].lon);
       grid[key].push_back((int)i);
     }
-    built = 1;
+    g.grid_built = 1;
   }
   double lat = p.lat, lon = p.lon;
   for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {

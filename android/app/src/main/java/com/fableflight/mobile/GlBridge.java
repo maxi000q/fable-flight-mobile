@@ -1,30 +1,69 @@
 package com.fableflight.mobile;
 
-/** The JNI bridge to the native engine (fable_render.cpp). */
+/** The JNI bridge to the native engine (fable_render.cpp).
+ *  The library loads safely: if the native side is missing or incompatible,
+ *  the game still shows its menus and picker instead of crashing at the
+ *  first button press (the old instant-crash path). */
 public final class GlBridge {
-    // Load the native engine
-    static { System.loadLibrary("fableflight"); }
+    private static boolean loaded = false;
 
-    public static native boolean nativeInit(int acIndex);
-    public static native void nativeResize(int w, int h);
-    public static native void nativeRender(double dt);
-    public static native void nativeSetControls(double pitch, double roll, double yaw, double throttle);
-    public static native void nativeAction(int action);        // 0 gear, 1 flaps dn, 2 flaps up, 3 brakes,
+    static {
+        try {
+            System.loadLibrary("fableflight");
+            loaded = true;
+        } catch (Throwable t) {
+            android.util.Log.e("FableFlight", "native lib unavailable: " + t);
+            loaded = false;
+        }
+    }
+
+    public static boolean isNativeReady() { return loaded; }
+
+    public static boolean init(int acIndex) { return loaded && nativeInit(acIndex); }
+    public static void resize(int w, int h) { if (loaded) nativeResize(w, h); }
+    public static void render(double dt) { if (loaded) nativeRender(dt); }
+    public static void setControls(double p, double r, double y, double t) {
+        if (loaded) nativeSetControls(p, r, y, t);
+    }
+    public static void action(int a) { if (loaded) nativeAction(a); }
+    public static void setQuality(int q) { if (loaded) nativeSetQuality(q); }
+    public static void spawnAt(double la, double lo, double hdg, double alt) {
+        if (loaded) nativeSpawnAt(la, lo, hdg, alt);
+    }
+    public static double[] state() { return loaded ? nativeState() : null; }
+    public static String aptInfo() { return loaded ? nativeAptInfo() : ""; }
+    public static String message() { return loaded ? nativeMessage() : ""; }
+    public static void setWeather(double wd, double wk, double g, double v, double t, double d, double q) {
+        if (loaded) nativeSetWeather(wd, wk, g, v, t, d, q);
+    }
+    public static void setTod(double tod) { if (loaded) nativeSetTod(tod); }
+    public static void setCam(double yaw, double pitch) { if (loaded) nativeSetCam(yaw, pitch); }
+    public static void addAirports(String[] id, String[] nm, double[] la, double[] lo,
+                                   int[] kd, int[] rw, double[] lg) {
+        if (loaded) nativeAddAirports(id, nm, la, lo, kd, rw, lg);
+    }
+
+    // ---- raw natives (never called directly; every public wrapper guards on `loaded`) ----
+    private static native boolean nativeInit(int acIndex);
+    private static native void nativeResize(int w, int h);
+    private static native void nativeRender(double dt);
+    private static native void nativeSetControls(double pitch, double roll, double yaw, double throttle);
+    private static native void nativeAction(int action);        // 0 gear, 1 flaps dn, 2 flaps up, 3 brakes,
                                                               // 4 parking, 5 spoilers, 6 reversers, 7 engine,
                                                               // 8 afterburner, 9 camera, 10 pause
-    public static native void nativeSetQuality(int quality);   // 0..5
-    public static native void nativeSpawnAt(double lat, double lon, double hdgDeg, double altM);
-    public static native double[] nativeState();               // instrument snapshot
-    public static native String nativeAptInfo();
-    public static native String nativeMessage();
-    public static native void nativeSetWeather(double windDir, double windKt, double gustKt,
+    private static native void nativeSetQuality(int quality);  // 0..5
+    private static native void nativeSpawnAt(double lat, double lon, double hdgDeg, double altM);
+    private static native double[] nativeState();              // instrument snapshot
+    private static native String nativeAptInfo();
+    private static native String nativeMessage();
+    private static native void nativeSetWeather(double windDir, double windKt, double gustKt,
                                                double visM, double tempC, double dewC, double qnh);
-    public static native void nativeSetTod(double tod);
-    public static native void nativeSetCam(double yaw, double pitch);
-    public static native void nativeAddAirports(String[] idents, String[] names, double[] lats,
-                                                 double[] lons, int[] kinds, int[] nrwys, double[] longest);
-    public static native int nativeAircraftCount();
-    public static native String nativeAircraftInfo(int i);     // name|blurb|id
+    private static native void nativeSetTod(double tod);
+    private static native void nativeSetCam(double yaw, double pitch);
+    private static native void nativeAddAirports(String[] idents, String[] names, double[] lats,
+                                                double[] lons, int[] kinds, int[] nrwys, double[] longest);
+    private static native int nativeAircraftCount();
+    private static native String nativeAircraftInfo(int i);   // name|blurb|id
 
     private GlBridge() {}
 }

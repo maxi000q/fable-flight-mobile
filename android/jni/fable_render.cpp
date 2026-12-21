@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <mutex>
 
 #define TAG "FableRender"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -21,7 +22,8 @@ namespace fable {
 // ---------------------------------------------------------------- shaders
 static const char* VS_SKY = R"(#version 300 es
 precision highp float;
-in vec3 aPos; out vec3 vDir;
+layout(location = 0) in vec3 aPos;
+out vec3 vDir;
 void main(){ vDir = aPos; gl_Position = vec4(aPos.xy, 0.9999, 1.0); })";
 static const char* FS_SKY = R"(#version 300 es
 precision highp float;
@@ -44,7 +46,8 @@ void main(){
 
 static const char* VS_TERRAIN = R"(#version 300 es
 precision highp float;
-in vec3 aPos; in float aH;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in float aH;
 uniform mat4 uVP; uniform vec3 uEye;
 out float vH; out vec3 vWorld; out float vDist;
 void main(){
@@ -74,18 +77,19 @@ void main(){
 
 static const char* VS_OBJ = R"(#version 300 es
 precision highp float;
-in vec3 aPos; in vec3 aNrm;
-uniform mat4 uVP; uniform mat4 uModel;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+uniform mat4 uVP; uniform mat4 uModel; uniform vec3 uEye;
 out vec3 vN; out float vDist;
 void main(){
   vec4 w = uModel * vec4(aPos, 1.0);
-  vN = mat3(uModel) * aNrm; vDist = length(w.xyz - gl_PositionGuard());
+  vN = mat3(uModel) * aNrm;
+  vDist = length(w.xyz - uEye);
   gl_Position = uVP * w;
-}
-vec3 gl_PositionGuard(){ return vec3(0.0); })";
+})";
 
 static const char* FS_OBJ = R"(#version 300 es
-precision highp float;
+precision mediump float;
 in vec3 vN; in float vDist;
 uniform vec3 uSun; uniform float uTod; uniform vec4 uCol;
 out vec4 o;
@@ -133,27 +137,28 @@ static void mpersp(float* m, float fov, float asp, float n, float f) {
   m[0] = t / asp; m[5] = t; m[10] = (n + f) / (n - f); m[11] = -1; m[14] = 2 * n * f / (n - f);
 }
 static void mlook(float* m, const Vec3& eye, const Vec3& at, const Vec3& up) {
+  // column-major for OpenGL: column i = basis vector i, last column = -R*eye
   Vec3 z = (eye - at).norm();
   Vec3 x = up.cross(z).norm();
   Vec3 y = z.cross(x);
-  float o[16] = { (float)x.x, (float)y.x, (float)z.x, 0,
-                  (float)x.y, (float)y.y, (float)z.y, 0,
-                  (float)x.z, (float)y.z, (float)z.z, 0,
-                  0, 0, 0, 1 };
-  float tr[16]; midentity(tr);
-  tr[12] = (float)-eye.dot(x); tr[13] = (float)-eye.dot(y); tr[14] = (float)-eye.dot(z);
-  mmul(m, tr, o);
+  midentity(m);
+  m[0] = (float)x.x; m[1] = (float)y.x; m[2] = (float)z.x; m[3] = 0.0f;
+  m[4] = (float)x.y; m[5] = (float)y.y; m[6] = (float)z.y; m[7] = 0.0f;
+  m[8] = (float)x.z; m[9] = (float)y.z; m[10] = (float)z.z; m[11] = 0.0f;
+  m[12] = (float)-eye.dot(x); m[13] = (float)-eye.dot(y); m[14] = (float)-eye.dot(z); m[15] = 1.0f;
 }
 
 // ---------------------------------------------------------------- render state
 struct Renderer {
   GLuint sky_p, ter_p, obj_p;
   GLuint sky_vao, ter_vao;
+  GLuint ter_vbo;
   GLsizei ter_n;
   GLuint ac_vao; GLsizei ac_n;
   bool init = false;
   int frame = 0;
   std::vector<float> terrain_pos;   // reused CPU buffer
+  bool terrain_valid = false;       // set once the VBO has data
 } R;
 
 static void build_terrain_ring(int lod) {
@@ -176,12 +181,16 @@ static void build_terrain_ring(int lod) {
       Vec3 v0 = corner(a, b), v1 = corner(c, b), v2 = corner(c, d), v3 = corner(a, d);
       float x0 = (float)v0.x, y0 = (float)v0.y, z0 = (float)v0.z;
       (void)x0; (void)y0; (void)z0;
-      R.terrain_pos.insert(R.terrain_pos.end(), { (float)v0.x,(float)v0.y,(float)v0.z, 1,
-        (float)v1.x,(float)v1.y,(float)v1.z, 1,
-        (float)v2.x,(float)v2.y,(float)v2.z, 1,
-        (float)v0.x,(float)v0.y,(float)v0.z, 1,
-        (float)v2.x,(float)v2.y,(float)v2.z, 1,
-        (float)v3.x,(float)v3.y,(float)v3.z, 1 });
+      float h0 = (float)terrain_height(p.lat + b / 111000.0, p.lon + a / (111000.0 * cos(p.lat * PI / 180.0)));
+      float h1 = (float)terrain_height(p.lat + b / 111000.0, p.lon + c / (111000.0 * cos(p.lat * PI / 180.0)));
+      float h2 = (float)terrain_height(p.lat + d / 111000.0, p.lon + c / (111000.0 * cos(p.lat * PI / 180.0)));
+      float h3 = (float)terrain_height(p.lat + d / 111000.0, p.lon + a / (111000.0 * cos(p.lat * PI / 180.0)));
+      R.terrain_pos.insert(R.terrain_pos.end(), { (float)v0.x,(float)v0.y,(float)v0.z, h0,
+        (float)v1.x,(float)v1.y,(float)v1.z, h1,
+        (float)v2.x,(float)v2.y,(float)v2.z, h2,
+        (float)v0.x,(float)v0.y,(float)v0.z, h0,
+        (float)v2.x,(float)v2.y,(float)v2.z, h2,
+        (float)v3.x,(float)v3.y,(float)v3.z, h3 });
     }
   }
 }
@@ -199,6 +208,16 @@ static void init_renderer() {
   glBufferData(GL_ARRAY_BUFFER, sizeof(sky), sky, GL_STATIC_DRAW);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+  glBindVertexArray(0);
+  // terrain VAO: aPos (vec3, stride 16, offset 0) + aH (float, offset 12)
+  glGenVertexArrays(1, &R.ter_vao);
+  glBindVertexArray(R.ter_vao);
+  glGenBuffers(1, &R.ter_vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, R.ter_vbo);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 16, (void*)0);
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 16, (void*)12);
   glBindVertexArray(0);
   R.init = true;
   LOGI("renderer init ok");
@@ -259,13 +278,32 @@ static double last_t = 0;
 static void render_frame(double dt) {
   if (!R.init) init_renderer();
   const QualitySet& qs = g.qs;
+  // fps cap by quality (Potato/VeryLow: 30, Low/Medium: 60, High/Ultra: none)
+  if (qs.fps_cap > 0) {
+    static double carry = 0;
+    carry += dt;
+    double want = 1.0 / qs.fps_cap;
+    if (carry < want) return;   // this frame is too early: skip it
+    carry = 0;
+  }
   // physics substeps
   if (!g.paused) {
     int n = g.plane.spec->mass > 100000 ? 4 : 2;
     for (int i = 0; i < n; i++) physics(g.plane, dt / n);
   }
-  find_nearest();
-  if ((g.frames & 15) == 0) build_terrain_ring(qs.terrain_lod);
+  {
+    std::lock_guard<std::mutex> lk(g.db_mutex);
+    find_nearest();
+  }
+  if ((g.frames & 15) == 0) {
+    build_terrain_ring(qs.terrain_lod);
+    if (!R.terrain_pos.empty()) {
+      glBindBuffer(GL_ARRAY_BUFFER, R.ter_vbo);
+      glBufferData(GL_ARRAY_BUFFER, R.terrain_pos.size() * 4, R.terrain_pos.data(), GL_DYNAMIC_DRAW);
+      R.ter_n = R.terrain_pos.size() / 4;
+      R.terrain_valid = true;
+    }
+  }
 
   glViewport(0, 0, g.vw, g.vh);
   glClearColor(0.5f, 0.7f, 0.9f, 1);
@@ -312,9 +350,11 @@ static void render_frame(double dt) {
   glUniform3f(loc(R.ter_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
   glUniform1f(loc(R.ter_p, "uTod"), (float)g.tod);
   glUniform1f(loc(R.ter_p, "uLOD"), (float)qs.terrain_lod);
-  glBindVertexArray(R.ter_vao);
-  glDrawArrays(GL_TRIANGLES, 0, R.ter_n);
-  glBindVertexArray(0);
+  if (R.terrain_valid) {
+    glBindVertexArray(R.ter_vao);
+    glDrawArrays(GL_TRIANGLES, 0, R.ter_n);
+    glBindVertexArray(0);
+  }
 
   // aircraft
   float model[16];
@@ -324,9 +364,11 @@ static void render_frame(double dt) {
                      (float)x.y, (float)y.y, (float)z.y, 0,
                      (float)x.z, (float)y.z, (float)z.z, 0,
                      (float)p.pos.x, (float)p.pos.y, (float)p.pos.z, 1 };
+    // (columns: x/y/z basis + translation, matches mlook's column-major)
     memcpy(model, mm, 64);
   }
   glUseProgram(R.obj_p);
+  glUniform3f(loc(R.obj_p, "uEye"), (float)eye.x, (float)eye.y, (float)eye.z);
   glUniformMatrix4fv(loc(R.obj_p, "uVP"), 1, GL_FALSE, vp);
   glUniformMatrix4fv(loc(R.obj_p, "uModel"), 1, GL_FALSE, model);
   glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
@@ -345,7 +387,13 @@ static void render_frame(double dt) {
 extern "C" {
 
 JNIEXPORT jboolean JNICALL Java_com_fableflight_mobile_GlBridge_nativeInit(JNIEnv*, jobject, jint acIndex) {
-  g = Game();
+  // reset the flight state in place (Game holds a mutex: not copyable)
+  g.plane = Plane();
+  g.nearest_apt = -1; g.apt_dist = 0; g.apt_bearing = 0;
+  g.tod = 12.5; g.cam_mode = 0; g.cam_yaw = 0; g.cam_pitch = 0.25;
+  g.paused = 0; g.hud_on = 1; g.t = 0; g.frames = 0;
+  g.msg[0] = 0; g.msg_t = 0; g.vw = 0; g.vh = 0; g.wx = Metar{};
+  g.airports.clear(); g.navaids.clear(); g.traffic.clear();
   g.plane.spec_index = acIndex;
   g.plane.spec = &AIRCRAFT[acIndex];
   g.plane.fuel = g.plane.spec->fuel_kg;
@@ -464,6 +512,7 @@ JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeAddAirports(JN
   jint* kd = env->GetIntArrayElements(kinds, nullptr);
   jint* nr = env->GetIntArrayElements(nrwys, nullptr);
   jdouble* lg = env->GetDoubleArrayElements(longest, nullptr);
+  std::lock_guard<std::mutex> lk(g.db_mutex);
   g.airports.reserve(n);
   for (int i = 0; i < n; i++) {
     Airport a;
@@ -478,6 +527,7 @@ JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeAddAirports(JN
   env->ReleaseIntArrayElements(nrwys, nr, JNI_ABORT);
   env->ReleaseDoubleArrayElements(longest, lg, JNI_ABORT);
   LOGI("airports loaded: %zu", g.airports.size());
+  g.grid_built = 0;   // rebuild the nearest-grid with the new airports
 }
 
 JNIEXPORT jint JNICALL Java_com_fableflight_mobile_GlBridge_nativeAircraftCount(JNIEnv*, jobject) { return N_AIRCRAFT; }
