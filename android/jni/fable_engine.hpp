@@ -285,8 +285,14 @@ static void physics(Plane& p, double dt) {
     p.r += (p.yaw_in * 1.1 - p.r) * damp;
   }
 
-  // integrate attitude about body axes
-  Vec3 w = p.front * p.p + p.up * p.q + rightv * p.r;
+  // integrate attitude about body axes; on the ground, nose-up rotation
+  // pitches the body about the wheels (physics of rotating for takeoff)
+  double ground_pitch = 0;
+  double agl_now = p.pos.len() - (R_EARTH + terrain_height(p.lat, p.lon));
+  if (p.on_ground && agl_now < 3.0 && V > 8.0) {
+    ground_pitch = p.pitch_in * clampd(V / 30.0, 0.2, 1.0) * 0.55;
+  }
+  Vec3 w = p.front * p.p + p.up * (p.q + ground_pitch) + rightv * p.r;
   Vec3 nf = (fwd + w.cross(fwd) * dt).norm();
   Vec3 nu = (upv + w.cross(upv) * dt).norm();
   Vec3 nr = nf.cross(nu);
@@ -317,38 +323,23 @@ static void physics(Plane& p, double dt) {
   p.alt_agl = agl;
   double gear_h = p.gear_down ? 1.6 : 0.5;
   if (agl < gear_h + s->span * 0.12) {
-    if (p.vel.dot(nup) < 0.5 || agl < 1.0) {
-      // wheels: rest on the ground
-      double rest_h = ground + gear_h + s->span * 0.12;
-      p.pos = p.pos.norm() * (rest_h);
-      Vec3 nvel = nup * p.vel.dot(nup);
-      if (p.vel.dot(nup) < 0) {
-        double sink = -p.vel.dot(nup);
-        p.vel = p.vel - nvel;
-        if (sink > 4.0) p.damage += (sink - 4.0) * 0.08;   // hard landing
-      }
-      // rolling friction, brakes, nosewheel steering
+    // wheels on the ground: hold wheel height while not lifting; the pin
+    // lets go by itself once lift makes the vertical velocity positive
+    double rest_h = ground + gear_h + s->span * 0.12;
+    if (p.vel.dot(nup) < 0.5) {
+      p.pos = p.pos.norm() * rest_h;
+      double sink = -p.vel.dot(nup);
+      p.vel = p.vel - nup * p.vel.dot(nup);
+      if (sink > 4.0) p.damage += (sink - 4.0) * 0.08;
+      // rolling friction + brakes
       double mu = (p.brakes || p.parking) ? 0.45 : 0.02;
-      if (p.on_ground) {
-        // align heading slowly with velocity while rolling
-        double v = p.vel.len();
-        if (v > 0.5) {
-          Vec3 vdirg = p.vel.norm();
-          double steer = p.yaw_in * s->steer_max * clampd(25.0 / max(v, 1.0), 0.2, 1.0);
-          // rotate velocity about up by steer rate
-          double ca = cos(steer * dt * v * 0.15), sa = sin(steer * dt * v * 0.15);
-          Vec3 ve = east2, vn = north2;
-          Vec3 gv = vdirg * ca + nup.cross(vdirg) * sa;
-          double keep = 1.0 - mu * dt * 2;
-          p.vel = gv * v * clampd(keep, 0, 1);
-        }
-        if (p.vel.len() < 0.4 && (p.parking || p.throttle < 0.02)) p.vel = p.vel * 0;
-      }
-      p.on_ground = 1;
+      if (p.vel.len() > 0.2) p.vel = p.vel * clampd(1.0 - mu * dt, 0.0, 1.0);
     }
+    p.on_ground = 1;
   } else {
     p.on_ground = 0;
   }
+
 
   // damage: over-g and overspeed
   if (fabs(p.g_load) > s->g_break) p.damage += (fabs(p.g_load) - s->g_break) * dt * 0.15;
