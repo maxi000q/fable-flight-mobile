@@ -63,9 +63,17 @@ out vec4 o;
 void main(){
   float day = clamp(sin(uTod * 3.14159 / 12.0) + 0.2, 0.0, 1.0);
   float h = vH;
+  // the sea: depth-shaded water, brightened toward the sun
+  if (h < 0.0) {
+    float d = clamp(-h / 900.0, 0.0, 1.0);
+    vec3 col = mix(vec3(0.10, 0.28, 0.46), vec3(0.01, 0.06, 0.18), d);
+    col += vec3(0.25, 0.28, 0.30) * clamp(dot(normalize(vWorld), normalize(uSun)), 0.0, 1.0) * 0.6;
+    col *= mix(0.3, 1.0, day);
+    o = vec4(col, 1.0); return;
+  }
   vec3 low = vec3(0.28, 0.42, 0.20), mid = vec3(0.45, 0.45, 0.30), high = vec3(0.55, 0.50, 0.44), snow = vec3(0.92, 0.94, 0.97);
   vec3 col = h < 3.0 ? low : h < 800.0 ? mix(low, mid, h / 800.0) : h < 2200.0 ? mix(mid, high, (h - 800.0) / 1400.0) : mix(high, snow, clamp((h - 2200.0) / 800.0, 0.0, 1.0));
-  if (h < 0.5) col = vec3(0.90, 0.85, 0.72);  // sand/shore
+  if (h < 0.8) col = vec3(0.90, 0.85, 0.72);  // sand/shore
   // facet normal from the mesh is flat-shaded by GPU interpolators; add sun
   float sun = clamp(dot(normalize(vWorld), normalize(uSun)), 0.0, 1.0);
   col *= 0.55 + 0.6 * sun;
@@ -80,24 +88,26 @@ static const char* VS_OBJ = R"(#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec3 aCol;
 uniform mat4 uVP; uniform mat4 uModel; uniform vec3 uEye;
-out vec3 vN; out float vDist;
+out vec3 vN; out vec3 vC; out float vDist;
 void main(){
   vec4 w = uModel * vec4(aPos, 1.0);
   vN = mat3(uModel) * aNrm;
+  vC = aCol;
   vDist = length(w.xyz - uEye);
   gl_Position = uVP * w;
 })";
 
 static const char* FS_OBJ = R"(#version 300 es
 precision mediump float;
-in vec3 vN; in float vDist;
+in vec3 vN; in vec3 vC; in float vDist;
 uniform vec3 uSun; uniform float uTod; uniform vec4 uCol;
 out vec4 o;
 void main(){
   float day = clamp(sin(uTod * 3.14159 / 12.0) + 0.2, 0.0, 1.0);
   float l = 0.5 + 0.5 * clamp(dot(normalize(vN), normalize(uSun)), 0.0, 1.0);
-  o = vec4(uCol.rgb * l * mix(0.3, 1.0, day), uCol.a);
+  o = vec4(uCol.rgb * vC * l * mix(0.3, 1.0, day), uCol.a);
 })";
 
 // ---------------------------------------------------------------- GL helpers
@@ -155,12 +165,31 @@ struct Renderer {
   GLuint sky_vao, ter_vao;
   GLuint ter_vbo;
   GLsizei ter_n;
-  GLuint ac_vao; GLsizei ac_n;
+  GLuint ac_vao, ac_vbo; GLsizei ac_n;
+  GLuint rw_vao, rw_vbo; GLsizei rw_n; int rw_apt = -1;   // the runway pad
+  GLuint cl_vao, cl_vbo; GLsizei cl_n;                     // the clouds
+  double cl_lat = 0, cl_lon = 0;                          // where the clouds were laid out
   bool init = false;
   int frame = 0;
   std::vector<float> terrain_pos;   // reused CPU buffer
   bool terrain_valid = false;       // set once the VBO has data
 } R;
+
+// upload a pos/normal/colour mesh (36-byte stride) into a fresh VAO/VBO pair
+static void upload_obj_mesh(std::vector<float>& v, GLuint& vao, GLuint& vbo, GLsizei& n) {
+  if (vao) glDeleteVertexArrays(1, &vao);
+  if (vbo) glDeleteBuffers(1, &vbo);
+  glGenVertexArrays(1, &vao);
+  glBindVertexArray(vao);
+  glGenBuffers(1, &vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo);
+  glBufferData(GL_ARRAY_BUFFER, v.size() * 4, v.data(), GL_DYNAMIC_DRAW);
+  glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, (void*)0);
+  glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, (void*)12);
+  glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, (void*)24);
+  glBindVertexArray(0);
+  n = (GLsizei)(v.size() / 9);
+}
 
 static void build_terrain_ring(int lod) {
   // rings of quads around the aircraft: (2R+1)^2 grid of (300..3000)m cells
@@ -196,6 +225,99 @@ static void build_terrain_ring(int lod) {
   }
 }
 
+// ---------------------------------------------------------------- runway pad
+// The nearest airport's runway(s): grey strips with centrelines, drawn on
+// the terrain. OurAirports' rows carried the length; the heading is not in
+// the mobile database, so the strips run the compass directions — geometry
+// on the field, which the quality presets never drop.
+static void build_runway() {
+  R.rw_n = 0;
+  if (g.nearest_apt < 0 || g.nearest_apt >= (int)g.airports.size()) { R.rw_apt = -1; return; }
+  if (R.rw_apt == g.nearest_apt) return;          // unchanged since the last build
+  R.rw_apt = g.nearest_apt;
+  const Airport& a = g.airports[g.nearest_apt];
+  double gh = ground_height(a.lat, a.lon) + 0.3;
+  double lenM = a.longest > 300.0 ? a.longest : 1800.0;
+  Vec3 asph{0.22, 0.22, 0.24}, line{0.88, 0.88, 0.82};
+  std::vector<float> v;
+  Vec3 up = up_at(a.lat, a.lon);
+  auto quad = [&](Vec3 p1, Vec3 p2, Vec3 p3, Vec3 p4, Vec3 col) {
+    for (Vec3 w : { p1, p2, p3, p1, p3, p4 }) {
+      v.insert(v.end(), { (float)w.x, (float)w.y, (float)w.z,
+                          (float)up.x, (float)up.y, (float)up.z,
+                          (float)col.x, (float)col.y, (float)col.z });
+    }
+  };
+  // a strip between two lat/lon corners, with centreline dashes
+  auto strip = [&](double la1, double lo1, double la2, double lo2, bool ns) {
+    Vec3 p1 = lla_to_ecef(la1, lo1, gh), p2 = lla_to_ecef(la2, lo1, gh);
+    Vec3 p3 = lla_to_ecef(la2, lo2, gh), p4 = lla_to_ecef(la1, lo2, gh);
+    quad(p1, p2, p3, p4, asph);
+    // centreline: dashes every 60 m, 30 m long, 1.5 m wide
+    double cx = (la1 + la2) / 2, cz = (lo1 + lo2) / 2;
+    for (double t = -lenM * 0.45; t < lenM * 0.45; t += 60.0) {
+      double s = t / 111000.0, e = (t + 30.0) / 111000.0, w = 0.75 / 111000.0;
+      if (ns) quad(lla_to_ecef(cx + s, cz - w, gh), lla_to_ecef(cx + e, cz - w, gh),
+                  lla_to_ecef(cx + e, cz + w, gh), lla_to_ecef(cx + s, cz + w, gh), line);
+      else    quad(lla_to_ecef(cx - w, cz + s, gh), lla_to_ecef(cx + w, cz + s, gh),
+                  lla_to_ecef(cx + w, cz + e, gh), lla_to_ecef(cx - w, cz + e, gh), line);
+    }
+  };
+  double halfLen = lenM / 2 / 111000.0, w45 = 22.5 / 111000.0;
+  strip(a.lat - halfLen, a.lon - w45, a.lat + halfLen, a.lon + w45, true);   // N-S
+  if (a.rwys >= 2) {   // the crosswind strip
+    double hw = 22.5 / (111000.0 * cos(a.lat * PI / 180.0));
+    strip(a.lat - hw, a.lon - halfLen * cos(a.lat * PI / 180.0),
+          a.lat + hw, a.lon + halfLen * cos(a.lat * PI / 180.0), false);
+  }
+  upload_obj_mesh(v, R.rw_vao, R.rw_vbo, R.rw_n);
+}
+
+// ---------------------------------------------------------------- clouds
+// Stationary billboard clouds on a 3.5 km hash grid around the aircraft,
+// translucent, count and cover by the quality preset. Re-laid when the
+// aircraft leaves the cell they were laid out around.
+static void build_clouds() {
+  int dens = g.qs.clouds;
+  if (dens <= 0) {
+    if (R.cl_vao) { glDeleteVertexArrays(1, &R.cl_vao); R.cl_vao = 0; R.cl_vbo = 0; }
+    R.cl_n = 0; R.cl_lat = g.plane.lat; R.cl_lon = g.plane.lon;
+    return;
+  }
+  double dLat = g.plane.lat - R.cl_lat, dLon = (g.plane.lon - R.cl_lon) * cos(g.plane.lat * PI / 180.0);
+  if (R.cl_n > 0 && hypot(dLat, dLon) * 111000.0 < 2500.0) return;
+  R.cl_lat = g.plane.lat; R.cl_lon = g.plane.lon;
+  const double CELL = 3500.0;
+  double mx = g.plane.lon * 111000.0 * cos(g.plane.lat * PI / 180.0);
+  double my = g.plane.lat * 111000.0;
+  int cells = dens == 1 ? 3 : 5;
+  std::vector<float> v;
+  for (int gy = -cells; gy <= cells; gy++) for (int gx = -cells; gx <= cells; gx++) {
+    uint64_t cx = (uint64_t)floor(mx / CELL) + gx, cy = (uint64_t)floor(my / CELL) + gy;
+    uint64_t h = cx * 1000003ull + cy * 47007ull;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    if ((h % 1000) >= (dens == 1 ? 55u : 30u)) continue;   // cell holds no cloud
+    double ox = mx + gx * CELL + (double)(h % 1000) / 1000.0 * CELL - CELL / 2;
+    double oy = my + gy * CELL + (double)((h >> 10) % 1000) / 1000.0 * CELL - CELL / 2;
+    double alt = 1700.0 + (double)((h >> 20) % 1500);
+    double sx = 380.0 + (double)((h >> 30) % 550);
+    double sy = 300.0 + (double)((h >> 40) % 350);
+    double la = oy / 111000.0, lo = ox / (111000.0 * cos(g.plane.lat * PI / 180.0));
+    Vec3 c = lla_to_ecef(la, lo, alt);
+    Vec3 up = c.norm(), east = east_at(la, lo), north = north_at(la, lo);
+    double br = 0.90 + (double)((h >> 50) % 100) / 1000.0;
+    Vec3 col{br, br, br + 0.02};
+    Vec3 e2 = east * (sx * 0.5), n2 = north * (sy * 0.5);
+    for (Vec3 w : { c - e2 - n2, c + e2 - n2, c + e2 + n2, c - e2 + n2,
+                    c - e2 - n2, c + e2 + n2, c + e2 + n2, c - e2 + n2 }) {
+      v.insert(v.end(), { (float)w.x, (float)w.y, (float)w.z,
+                          (float)up.x, (float)up.y, (float)up.z,
+                          (float)col.x, (float)col.y, (float)col.z });
+    }
+  }
+  upload_obj_mesh(v, R.cl_vao, R.cl_vbo, R.cl_n);
+}
+
 static void init_renderer() {
   R.sky_p = prog(VS_SKY, FS_SKY);
   R.ter_p = prog(VS_TERRAIN, FS_TERRAIN);
@@ -224,57 +346,217 @@ static void init_renderer() {
   LOGI("renderer init ok");
 }
 
-// aircraft mesh: built once per type — box fuselage + wing planes + fin
+// aircraft mesh: a real silhouette per type, built once — fuselage tube,
+// swept tapered wings with dihedral, tailplane, fin(s), engine pods, prop
+// discs, the H145's rotor, the B-2's flying wing, deltas for Concorde and
+// the Blackbird — each part carrying its own colour, so every aircraft
+// looks like itself instead of a shared box.
 static void build_aircraft_mesh(int idx) {
   if (R.ac_vao) glDeleteVertexArrays(1, &R.ac_vao);   // a new type drops the old mesh
   R.ac_vao = 0; R.ac_n = 0;
   const AcSpec* s = &AIRCRAFT[idx];
-  std::vector<float> pos;  // x,y,z, nx,ny,nz
-  double L = s->cam_dist * 1.1, W = s->span, H = W * 0.16;
-  if (s->engine.kind == 4) { L = 14.0; W = 11.0; H = 3.5; }   // H145
-  if (s->engine.kind == 3) { L = 70.0; W = 9.0; H = 9.0; }    // starship stack
-  double fusL = L * 0.55, fusR = W * 0.07 + 0.4;
-  // fuselage box (along -z nose)
-  // simple: 6 faces of fuselage + 2 wing quads + fin quad + tailplane
-  auto addQuad = [&](Vec3 a, Vec3 b, Vec3 c, Vec3 d) {
+  const char* id = s->id;
+
+  std::vector<float> pos;
+  Vec3 fus, wingC, engC, accC, propC{0.72, 0.75, 0.80};
+  double L = 10, fr = 1, sweep = 0.4, dihedral = 0.06, finH = 0.10;
+  int pods = 0, fins = 1;
+  bool highWing = false, delta = false, rotor = false, fwing = false, prop = false;
+  engC = {0.25, 0.26, 0.28};
+
+  // shape and colours per type: the real length, fuselage radius and wing
+  // geometry of the real aircraft (spans come from the spec itself)
+  if      (!strcmp(id, "c172"))     { L=8.3;  fr=0.62; sweep=0.05; dihedral=0.03; prop=true;
+    fus={0.92,0.94,0.96}; wingC={0.76,0.79,0.83}; accC={0.78,0.16,0.14}; }
+  else if (!strcmp(id, "dr400"))   { L=8.7;  fr=0.62; sweep=0.04; dihedral=0.03; highWing=true; prop=true;
+    fus={0.93,0.95,0.96}; wingC={0.80,0.82,0.85}; accC={0.80,0.18,0.15}; }
+  else if (!strcmp(id, "pa28"))    { L=8.4;  fr=0.62; sweep=0.03; dihedral=0.05; prop=true;
+    fus={0.92,0.94,0.96}; wingC={0.72,0.75,0.79}; accC={0.75,0.18,0.16}; }
+  else if (!strcmp(id, "bonanza")) { L=10.6; fr=0.72; sweep=0.06; dihedral=0.06; prop=true;
+    fus={0.93,0.95,0.97}; wingC={0.70,0.73,0.77}; accC={0.45,0.10,0.12}; }
+  else if (!strcmp(id, "b747"))    { L=70.6; fr=3.20; sweep=0.66; dihedral=0.09; pods=4;
+    fus={0.94,0.96,0.98}; wingC={0.72,0.75,0.78}; accC={0.20,0.35,0.75}; }
+  else if (!strcmp(id, "c130"))    { L=29.8; fr=1.85; sweep=0.05; dihedral=0.05; highWing=true; pods=4; prop=true;
+    fus={0.45,0.47,0.38}; wingC={0.38,0.40,0.33}; accC={0.28,0.30,0.24}; engC={0.30,0.32,0.26}; }
+  else if (!strcmp(id, "fa18"))    { L=17.1; fr=1.05; sweep=0.55; dihedral=0.0; pods=2; fins=2; finH=0.12;
+    fus={0.62,0.65,0.70}; wingC={0.55,0.58,0.62}; accC={0.30,0.32,0.36}; }
+  else if (!strcmp(id, "f4"))      { L=19.8; fr=0.95; sweep=0.60; dihedral=0.0; pods=2; fins=1; finH=0.14;
+    fus={0.58,0.61,0.66}; wingC={0.52,0.55,0.60}; accC={0.30,0.32,0.36}; }
+  else if (!strcmp(id, "f22"))    { L=19.0; fr=1.15; sweep=0.50; dihedral=0.0; pods=2; fins=2; finH=0.14;
+    fus={0.55,0.58,0.63}; wingC={0.50,0.53,0.58}; accC={0.28,0.30,0.34}; }
+  else if (!strcmp(id, "b2"))      { L=21.0; fr=1.2; sweep=0.58; dihedral=-0.02; fins=0; fwing=true;
+    fus={0.30,0.31,0.33}; wingC={0.28,0.29,0.31}; accC={0.18,0.19,0.20}; }
+  else if (!strcmp(id, "starship")){ L=50.0; fr=2.25; sweep=0.10; dihedral=0.0; fins=2; finH=0.16;
+    fus={0.72,0.74,0.78}; wingC={0.72,0.74,0.78}; accC={0.20,0.21,0.23}; }
+  else if (!strcmp(id, "concorde")){ L=61.7; fr=1.40; sweep=1.05; dihedral=0.0; delta=true; fins=1; finH=0.10;
+    fus={0.93,0.95,0.97}; wingC={0.88,0.90,0.93}; accC={0.20,0.30,0.75}; }
+  else if (!strcmp(id, "sr71"))    { L=32.7; fr=0.80; sweep=0.90; dihedral=0.0; delta=true; pods=2; fins=2; finH=0.10;
+    fus={0.06,0.06,0.07}; wingC={0.05,0.05,0.06}; accC={0.04,0.04,0.05}; engC={0.04,0.04,0.05}; propC={0.10,0.10,0.11}; }
+  else if (!strcmp(id, "x15"))     { L=15.4; fr=1.05; sweep=0.35; dihedral=0.0; fins=1; finH=0.22;
+    fus={0.20,0.17,0.24}; wingC={0.18,0.16,0.22}; accC={0.10,0.09,0.13}; }
+  else if (!strcmp(id, "g650"))    { L=30.4; fr=1.20; sweep=0.55; dihedral=0.07; pods=2;
+    fus={0.93,0.95,0.97}; wingC={0.72,0.75,0.78}; accC={0.10,0.20,0.55}; }
+  else if (!strcmp(id, "a350"))    { L=66.8; fr=3.00; sweep=0.62; dihedral=0.09; pods=2;
+    fus={0.94,0.96,0.98}; wingC={0.72,0.75,0.78}; accC={0.13,0.30,0.70}; engC={0.15,0.16,0.18}; }
+  else if (!strcmp(id, "a320"))    { L=37.6; fr=2.00; sweep=0.55; dihedral=0.08; pods=2;
+    fus={0.94,0.96,0.98}; wingC={0.72,0.75,0.78}; accC={0.16,0.33,0.70}; }
+  else if (!strcmp(id, "a380"))    { L=72.7; fr=3.55; sweep=0.60; dihedral=0.09; pods=4;
+    fus={0.94,0.96,0.98}; wingC={0.72,0.75,0.78}; accC={0.20,0.45,0.85}; }
+  else /* h145 */                  { L=13.5; fr=1.05; rotor=true;
+    fus={0.95,0.78,0.15}; wingC={0.95,0.78,0.15}; accC={0.15,0.15,0.17}; engC={0.20,0.20,0.22}; }
+
+  double half = s->span * 0.5;
+  double zN = -L * 0.5, zT = L * 0.42;
+
+  // a quad into the mesh, colours included
+  auto quad = [&](Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec3 col) {
     Vec3 n = (b - a).cross(c - a).norm();
     for (Vec3 v : { a, b, c, a, c, d }) {
       pos.push_back((float)v.x); pos.push_back((float)v.y); pos.push_back((float)v.z);
       pos.push_back((float)n.x); pos.push_back((float)n.y); pos.push_back((float)n.z);
+      pos.push_back((float)col.x); pos.push_back((float)col.y); pos.push_back((float)col.z);
     }
   };
-  double zN = -fusL, zT = fusL * 0.8, r = fusR;
-  // fuselage: front(-z), back, sides in body frame (+x right, +y up, -z forward)
-  Vec3 f0{-r, -r, zN}, f1{r, -r, zN}, f2{r, r, zN}, f3{-r, r, zN};
-  Vec3 b0{-r * 0.5, -r * 0.5, zT}, b1{r * 0.5, -r * 0.5, zT}, b2{r * 0.5, r * 0.5, zT}, b3{-r * 0.5, r * 0.5, zT};
-  addQuad(f0, f1, f2, f3);      // nose cap
-  addQuad(b1, b0, b3, b2);      // tail cap
-  addQuad(f0, f1, b1, b0);      // belly
-  addQuad(f2, f3, b3, b2);      // top
-  addQuad(f1, f2, b2, b1);      // right
-  addQuad(f3, f0, b0, b3);      // left
-  // wings: box slabs
-  double wy = 0, wch = W * 0.14 + 0.8, wz = -fusL * 0.1, th = 0.25;
-  addQuad(Vec3{-W, wy, wz - wch}, Vec3{W, wy, wz - wch}, Vec3{W, wy, wz + wch}, Vec3{-W, wy, wz + wch});  // top
-  addQuad(Vec3{-W, wy - th, wz - wch}, Vec3{W, wy - th, wz - wch}, Vec3{W, wy - th, wz + wch}, Vec3{-W, wy - th, wz + wch});  // bottom
-  // fin
-  addQuad(Vec3{0, r, zT}, Vec3{0, W * 0.42 + r, zT - wch * 2}, Vec3{0, W * 0.42 + r, zT - wch}, Vec3{0, r, zT + wch * 0.3});
-  // tailplane
-  addQuad(Vec3{-W * 0.36, 0, zT - wch * 1.4}, Vec3{W * 0.36, 0, zT - wch * 1.4}, Vec3{W * 0.36, 0, zT - wch * 0.6}, Vec3{-W * 0.36, 0, zT - wch * 0.6});
+  // a tapered tube along z (fuselages, booms, pods): rings of 10 points,
+  // scaled in x/y, with end caps
+  auto tube = [&](double z0, double z1, double r0, double r1, Vec3 col,
+                  int rings, double yC = 0.0, double sx = 1.15, double sy = 0.95) {
+    auto ring = [&](double z, double r) {
+      std::vector<Vec3> pts;
+      for (int k = 0; k < 10; k++) {
+        double a = k * 6.2831853 / 10;
+        pts.push_back(Vec3{cos(a) * r * sx, yC + sin(a) * r * sy, z});
+      }
+      return pts;
+    };
+    std::vector<Vec3> first = ring(z0, r0), prev = first;
+    for (int i = 1; i <= rings; i++) {
+      double t = (double)i / rings;
+      std::vector<Vec3> cur = ring(lerp(z0, z1, t), lerp(r0, r1, t));
+      for (int k = 0; k < 10; k++) {
+        int k2 = (k + 1) % 10;
+        quad(prev[k], cur[k], cur[k2], prev[k2], col);
+      }
+      prev = cur;
+    }
+    Vec3 cA{0, yC, z0}, cB{0, yC, z1};
+    for (int k = 0; k < 10; k++) {
+      int k2 = (k + 1) % 10;
+      quad(cA, first[k], first[k2], cA, col);
+      quad(cB, prev[k2], prev[k], cB, col);
+    }
+  };
+  // a wing slab between two stations: leading edge (x, y, z) with chord c
+  // at each, thickness th — swept, tapered and with dihedral baked into the
+  // station positions the caller passes
+  auto slab = [&](double x0, double y0, double z0, double c0,
+                  double x1, double y1, double z1, double c1, double th, Vec3 col) {
+    Vec3 a0{x0, y0 + th, z0}, a1{x1, y1 + th, z1};              // LE top
+    Vec3 b0{x0, y0 + th, z0 + c0}, b1{x1, y1 + th, z1 + c1};    // TE top
+    Vec3 e0{x0, y0 - th, z0}, e1{x1, y1 - th, z1};              // LE bottom
+    Vec3 f0{x0, y0 - th, z0 + c0}, f1{x1, y1 - th, z1 + c1};    // TE bottom
+    quad(a0, a1, b1, b0, col);    // top skin
+    quad(f0, f1, e1, e0, col);    // bottom skin
+    quad(a0, e0, e1, a1, col);    // leading edge
+    quad(a1, b1, f1, e1, col);    // tip cap
+    quad(b0, b1, f1, f0, col);    // trailing edge
+  };
+  // a vertical fin rising h from (x, y0, z0), swept and canted outward
+  auto fin = [&](double x, double y0, double z0, double c0, double h, double cant, Vec3 col) {
+    double z1 = z0 + tan(0.35) * h;
+    double xt = x + sin(cant) * h;
+    double th = max(0.05, h * 0.04);
+    for (double dx : { -th, th })
+      quad(Vec3{x + dx, y0, z0}, Vec3{x + dx, y0, z0 + c0},
+           Vec3{xt + dx, y0 + h, z1 + c0 * 0.6}, Vec3{xt + dx, y0 + h, z1}, col);
+    quad(Vec3{x - th, y0, z0}, Vec3{xt - th, y0 + h, z1},
+         Vec3{xt + th, y0 + h, z1}, Vec3{x + th, y0, z0}, col);
+  };
+  // an octagon disc perpendicular to n (props, the rotor)
+  auto disc = [&](Vec3 c, Vec3 n, double r, Vec3 col) {
+    Vec3 t = fabs(n.y) < 0.9 ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+    Vec3 a = n.cross(t).norm(), b = n.cross(a);
+    for (int k = 0; k < 8; k++) {
+      double a0 = k * 6.2831853 / 8, a1 = (k + 1) * 6.2831853 / 8;
+      Vec3 p0 = c + a * (cos(a0) * r) + b * (sin(a0) * r);
+      Vec3 p1 = c + a * (cos(a1) * r) + b * (sin(a1) * r);
+      quad(c, p0, p1, c, col);
+    }
+  };
 
-  glGenVertexArrays(1, &R.ac_vao);
-  glBindVertexArray(R.ac_vao);
-  GLuint b; glGenBuffers(1, &b);
-  glBindBuffer(GL_ARRAY_BUFFER, b);
-  glBufferData(GL_ARRAY_BUFFER, pos.size() * 4, pos.data(), GL_STATIC_DRAW);
-  int stride = 24;
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (void*)0);
-  glEnableVertexAttribArray(1);
-  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (void*)12);
-  glBindVertexArray(0);
-  R.ac_n = pos.size() / 6;
+  // ---- assembly
+  double rootX = max(fr * 0.85, 0.3);
+  if (fwing) rootX = 0.2;
+  if (rotor) {
+    // H145: cabin, tail boom, stabiliser, fin, mast and the rotor disc
+    tube(-L * 0.5, L * 0.16, 0.82, 1.0, fus, 4, 0.1, 1.25, 0.9);
+    tube(L * 0.16, L * 0.48, 0.17, 0.13, accC, 3, 0.32, 1.0, 1.0);
+    slab(-1.3, 0.32, L * 0.34, 0.9, 1.3, 0.32, L * 0.42, 0.6, 0.05, accC);
+    fin(0.0, 0.4, L * 0.40, 0.7, 1.1, 0.0, accC);
+    tube(0.0, 0.55, 0.12, 0.10, engC, 1, 1.15, 1.0, 1.0);
+    disc(Vec3{0, 1.8, 0.1}, Vec3{0, 1, 0}, 5.3, propC);
+  } else {
+    bool deltaW = delta || fwing;
+    double zLEbase = fwing ? -L * 0.38 : delta ? -L * 0.12 : -L * 0.10;
+    // fuselage: nose taper, constant mid, tail taper
+    if (!fwing) {
+      tube(zN, zN + L * 0.16, fr * 0.28, fr, fus, 3, 0.0, 1.18, 0.95);
+      tube(zN + L * 0.16, zT - L * 0.25, fr, fr, fus, 2, 0.0, 1.18, 0.95);
+      tube(zT - L * 0.25, zT, fr, fr * 0.42, fus, 3, 0.0, 1.18, 0.95);
+    }
+    // wings: two stations a side, tapered, swept, with dihedral
+    bool wings = strcmp(id, "starship") != 0;
+    if (wings) {
+      double rootC = fwing ? L * 0.62 : delta ? L * 0.50 : L * 0.22;
+      double tipC = fwing ? 2.4 : delta ? rootC * 0.06 : rootC * 0.3;
+      double wy = highWing ? fr * 0.8 : fr * 0.05;
+      double mid = half * 0.55;
+      for (int sgn : { -1, 1 }) {
+        double x0 = sgn * rootX, x1 = sgn * mid, x2 = sgn * half;
+        double zLE1 = zLEbase + tan(sweep) * (mid - rootX);
+        double zLE2 = zLEbase + tan(sweep) * (half - rootX);
+        double y1 = wy + tan(dihedral) * (mid - rootX);
+        double y2 = wy + tan(dihedral) * (half - rootX);
+        slab(x0, wy, zLEbase, rootC, x1, y1, zLE1, rootC * 0.55, 0.09 * rootC + 0.06, wingC);
+        slab(x1, y1, zLE1, rootC * 0.55, x2, y2, zLE2, tipC, 0.05 * rootC + 0.04, wingC);
+      }
+    }
+    // tailplane (the deltas and the rocket are their own tails)
+    if (!deltaW && wings) {
+      double tpC = L * 0.07, tpZ = zT - L * 0.07, ty = fr * 0.9;
+      for (int sgn : { -1, 1 })
+        slab(sgn * rootX, ty, tpZ, tpC, sgn * half * 0.35, ty, tpZ + L * 0.04, tpC * 0.6, 0.15, wingC);
+    }
+    // fin(s)
+    for (int k = 0; k < fins; k++) {
+      double fx = fins == 2 ? (strcmp(id, "sr71") == 0 ? half * 0.85 : half * 0.38) * (k ? 1 : -1) : 0.0;
+      fin(fx, fr * 0.75, zT - L * 0.15, L * 0.10, L * finH, fins == 2 ? 0.42 : 0.0, accC);
+    }
+    // engine pods under the wings
+    if (pods > 0) {
+      double pr = max(0.30, fr * 0.33), pl = pr * 4.2;
+      for (int k = 0; k < pods; k++) {
+        double f = (pods == 4) ? ((k % 2 == 0) ? 0.42 : 0.68)
+                               : (strcmp(id, "sr71") == 0 ? 0.72 : 0.45);
+        double sgn = (pods == 2) ? (k == 0 ? -1.0 : 1.0) : (k < 2 ? -1.0 : 1.0);
+        double x = sgn * half * f;
+        double wyS = (highWing ? fr * 0.8 : fr * 0.05) + tan(dihedral) * (half * f - rootX);
+        double zS = zLEbase + tan(sweep) * (half * f - rootX) + pr * 1.6;
+        tube(zS - pl * 0.45, zS + pl * 0.55, pr, pr * 0.55, engC, 3, wyS - pr * 1.2, 1.0, 1.0);
+        if (!strcmp(id, "c130"))   // the turboprops turn on the pods
+          disc(Vec3{x, wyS - pr * 1.2, zS - pl * 0.5 - 0.1}, Vec3{0, 0, -1}, pr * 1.35, propC);
+      }
+    }
+    // prop disc at the nose (the piston types)
+    if (prop) disc(Vec3{0, 0, zN - 0.15}, Vec3{0, 0, -1}, max(0.80, s->engine.prop_d * 0.42), propC);
+    // the B-2's centre hump and the Starship's nose collar
+    if (fwing) tube(-L * 0.18, L * 0.26, 0.8, 0.9, fus, 3, 0.55, 1.2, 0.9);
+    if (!strcmp(id, "starship"))
+      tube(zN + L * 0.38, zN + L * 0.5, fr * 1.03, fr * 1.03, accC, 2, 0.0, 1.0, 1.0);
+  }
+  upload_obj_mesh(pos, R.ac_vao, R.ac_vbo, R.ac_n);
 }
+
 
 // ---------------------------------------------------------------- frame
 static double last_t = 0;
@@ -329,7 +611,15 @@ static void render_frame(double dt) {
   } else {                        // chase / orbit / tower
     Vec3 back = p.front * -1;
     Vec3 camdir = back + p.up * (-0.25 + g.cam_pitch);
-    camdir = camdir.norm();
+    // the drag control orbits the camera about the aircraft's up axis
+    if (g.cam_yaw != 0.0) {
+      double cy = cos(g.cam_yaw), sy = sin(g.cam_yaw);
+      Vec3 side = up.cross(camdir);
+      camdir = (camdir * cy + side * sy);
+      camdir = camdir.norm();
+    } else {
+      camdir = camdir.norm();
+    }
     eye = p.pos + camdir * (p.spec->cam_dist * (g.cam_mode == 0 ? 1.0 : 2.0)) + p.up * 2;
   }
   Vec3 at = p.pos + p.front * 4;
@@ -361,6 +651,22 @@ static void render_frame(double dt) {
     glBindVertexArray(0);
   }
 
+  // the runway pad at the nearest airport
+  build_runway();
+  if (R.rw_n > 0) {
+    float idm[16]; midentity(idm);
+    glUseProgram(R.obj_p);
+    glUniformMatrix4fv(loc(R.obj_p, "uVP"), 1, GL_FALSE, vp);
+    glUniformMatrix4fv(loc(R.obj_p, "uModel"), 1, GL_FALSE, idm);
+    glUniform3f(loc(R.obj_p, "uEye"), (float)eye.x, (float)eye.y, (float)eye.z);
+    glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
+    glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
+    glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, 1);
+    glBindVertexArray(R.rw_vao);
+    glDrawArrays(GL_TRIANGLES, 0, R.rw_n);
+    glBindVertexArray(0);
+  }
+
   // aircraft
   float model[16];
   {
@@ -384,6 +690,27 @@ static void render_frame(double dt) {
     glBindVertexArray(R.ac_vao);
     glDrawArrays(GL_TRIANGLES, 0, R.ac_n);
     glBindVertexArray(0);
+  }
+
+  // clouds: translucent billboards, depth-tested but never written
+  build_clouds();
+  if (R.cl_n > 0) {
+    float idm[16]; midentity(idm);
+    glUseProgram(R.obj_p);
+    glUniformMatrix4fv(loc(R.obj_p, "uVP"), 1, GL_FALSE, vp);
+    glUniformMatrix4fv(loc(R.obj_p, "uModel"), 1, GL_FALSE, idm);
+    glUniform3f(loc(R.obj_p, "uEye"), (float)eye.x, (float)eye.y, (float)eye.z);
+    glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
+    glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
+    glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, g.qs.clouds == 1 ? 0.42f : 0.58f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glBindVertexArray(R.cl_vao);
+    glDrawArrays(GL_TRIANGLES, 0, R.cl_n);
+    glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
   }
   g.frames++;
 }
@@ -456,7 +783,7 @@ JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeSpawnAt(JNIEnv
     jdouble lat, jdouble lon, jdouble hdgDeg, jdouble altM) {
   Plane& p = g.plane;
   p.lat = lat; p.lon = lon;
-  double th = terrain_height(lat, lon);
+  double th = ground_height(lat, lon);
   p.pos = lla_to_ecef(lat, lon, th + altM + 1.8);
   double hdg = hdgDeg * PI / 180;
   Vec3 up = p.pos.norm();
@@ -477,7 +804,8 @@ JNIEXPORT jdoubleArray JNICALL Java_com_fableflight_mobile_GlBridge_nativeState(
   double out[28] = { p.ias, p.tas, p.alt, p.alt_agl, p.vs, p.heading, p.alpha, p.beta,
     p.g_load, p.mach, p.fuel, p.fuel / max(p.spec->fuel_kg, 1.0), p.stall_warn,
     (double)p.gear_pos, (double)p.flaps, (double)p.on_ground, (double)p.damage, (double)p.n1, (double)p.engine_on, (double)p.throttle,
-    p.lat, p.lon, g.nearest_apt >= 0 ? g.apt_dist : 0.0, g.apt_bearing, (double)g.paused, (double)g.hud_on, (double)(g.frames % 1000) };
+    p.lat, p.lon, g.nearest_apt >= 0 ? g.apt_dist : 0.0, g.apt_bearing, (double)g.paused, (double)g.hud_on, (double)(g.frames % 1000),
+    (double)p.spec->engine.kind };
   jdoubleArray a = env->NewDoubleArray(28);
   env->SetDoubleArrayRegion(a, 0, 28, out);
   return a;

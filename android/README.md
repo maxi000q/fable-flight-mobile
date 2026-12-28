@@ -14,14 +14,25 @@ or was replaced by the phone-friendly service that does the same job.
 | Desktop (Rust) | Mobile (Java + C++) |
 | --- | --- |
 | 19 built-in aircraft, real Spec tables | The same 19, the same tables — `src/aircraft/*/mod.rs` extracted verbatim into `android/jni/aircraft_data.hpp` |
+| The aircraft picker's stills | The same pictures, shipped in the APK (`assets/aircraft/*.png`) |
 | Whole-aircraft flight model (`plane.rs`, `aero.rs`) | The same model: lift/drag from the Spec aero table, handling-gain rates, stall, over-g damage, gear, flaps, spoilers, reversers, afterburner |
 | Every airport on Earth (`airports.tsv.gz`, OurAirports) | The same database, shipped in the APK and loaded at spawn |
+| The moving map | A north-up moving map over the same database, pinch to zoom (MAP on the action bar) |
 | Live weather (METAR from aviationweather.gov) | The same feed, fetched by Java and pushed to the engine |
 | ATC voices (Kokoro ONNX) — cannot run on a phone | Android TTS speaks the same calls |
+| Engine, wind and warning sounds | Synthesised from the live flight state, per engine kind (piston buzz, fan whine, rocket roar, rotor chop) |
 | egui menus and HUD | Java views: same structure, same English text |
-| wgpu renderer (Vulkan/DX12, ray queries) | GLES3 renderer: sky dome, sun, terrain rings, aircraft |
+| wgpu renderer (Vulkan/DX12, ray queries) | GLES3 renderer: sky dome, sun, terrain rings, depth-shaded water, clouds, runway pads at the airports, per-type aircraft silhouettes with liveries |
 | OpenXR VR | Phone gyro camera (no headset needed) |
 | Multiplayer relays | Not carried over in this build (see Roadmap) |
+
+The aircraft are drawn per type: fuselage tube, swept tapered wings, tailplane,
+fin(s), engine pods and prop discs per the real geometry, each part in its
+livery colour — a 747 looks like a 747, the Blackbird is black, the H145
+carries its rotor disc. The touch controls are a virtual stick (lower left,
+with its knob drawn), a throttle strip (lower right, with its fill), a
+camera drag (the top of the screen orbits the chase camera) and the action
+bar (engine, gear, flaps, brakes, boost, camera, map, pause).
 
 ## The quality picker
 

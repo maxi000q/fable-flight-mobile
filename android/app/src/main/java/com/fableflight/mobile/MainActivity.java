@@ -5,20 +5,26 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.media.AudioTrack;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
+import android.view.GestureDetector;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -59,12 +65,23 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     double ias, tas, alt, agl, vs, hdg, gLoad, mach, fuelFrac, stall, gear, flaps,
            onGround, damage, n1, throttle, lat, lon, aptDist, aptBrg;
     int engineOn, paused;
+    // the chase camera's orbit, set by the drag control
+    double camYaw, camPitch = 0.25;
 
     // touch control values
     double tPitch, tRoll, tYaw, tThrottle;
     long lastHudUpdate;
     String aptInfo = "";
     String qualityNote = "";
+
+    // the moving map's copy of the airport database (kept as it is parsed)
+    static final List<String> mapIdents = new ArrayList<>();
+    static final List<Double> mapLats = new ArrayList<>(), mapLons = new ArrayList<>();
+    static final List<Integer> mapKinds = new ArrayList<>();
+
+    FrameLayout root;
+    MapView map;
+    EngineSound audio;
 
     // ---------------------------------------------------------------- lifecycle
     @Override
@@ -112,13 +129,16 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         hud.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.addView(gl);
         root.addView(hud);
         // the action bar rides on top of the HUD overlay, so its buttons take
         // their own touches and the rest of the screen stays stick and throttle
         root.addView(buildActionBar());
         setContentView(root);
+
+        // engine, wind and stall sound, synthesised from the flight state
+        if (audio == null) { audio = new EngineSound(); audio.start(); }
     }
 
     // ---------------------------------------------------------------- action bar
@@ -127,8 +147,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     // each one a GlBridge.action to the native engine. The strip overlays
     // the HUD view, so its touches never reach the stick or throttle.
     View buildActionBar() {
-        String[] labels = {"ENGINE", "GEAR", "FLAPS+", "FLAPS-", "BRAKES", "BOOST", "CAM", "PAUSE"};
-        int[] actions = {7, 0, 1, 2, 3, 8, 9, 10};
+        String[] labels = {"ENGINE", "GEAR", "FLAPS+", "FLAPS-", "BRAKES", "BOOST", "CAM", "MAP", "PAUSE"};
+        int[] actions = {7, 0, 1, 2, 3, 8, 9, -1, 10};
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(0xC00F131A);
@@ -151,6 +171,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             b.setPadding(4, 4, 4, 4);
             b.setBackgroundColor(0xFF1C222C);
             b.setOnClickListener(v -> {
+                if (a == -1) { toggleMap(); return; }
                 GlBridge.action(a);
                 String msg = GlBridge.message();
                 Toast.makeText(this, msg.isEmpty() ? label : msg,
@@ -161,12 +182,106 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         return bar;
     }
 
+    // ---------------------------------------------------------------- moving map
+    // The whole airport database on a north-up moving map, the aircraft at
+    // its centre, pinch to zoom — the desktop's map page at phone scale.
+    void toggleMap() {
+        if (map != null) {
+            root.removeView(map);
+            map = null;
+            return;
+        }
+        map = new MapView(this);
+        map.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(map);
+    }
+
+    class MapView extends View {
+        float pxPerM = 0.015f;
+        final ScaleGestureDetector pinch;
+
+        MapView(Context c) {
+            super(c);
+            setBackgroundColor(0xF50D1118);
+            pinch = new ScaleGestureDetector(c, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override public boolean onScale(ScaleGestureDetector d) {
+                    pxPerM *= d.getScaleFactor();
+                    pxPerM = (float) Math.max(0.0006, Math.min(0.25, pxPerM));
+                    invalidate();
+                    return true;
+                }
+            });
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            pinch.onTouchEvent(e);
+            return true;
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            super.onDraw(c);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            int w = getWidth(), h = getHeight();
+            double cx = w / 2.0, cy = h / 2.0;
+            double cosl = Math.cos(Math.toRadians(lat));
+            synchronized (mapIdents) {
+                for (int i = 0; i < mapIdents.size(); i++) {
+                    double dx = (mapLons.get(i) - lon) * 111000.0 * cosl;
+                    double dy = (mapLats.get(i) - lat) * 111000.0;
+                    double x = cx + dx * pxPerM, y = cy - dy * pxPerM;
+                    if (x < -40 || x > w + 40 || y < -40 || y > h + 40) continue;
+                    int kind = mapKinds.get(i);
+                    if (kind >= 2) {
+                        p.setColor(0xFFF5C518); p.setStrokeWidth(2);
+                        c.drawRect((float) x - 5, (float) y - 5, (float) x + 5, (float) y + 5, p);
+                    } else if (kind == 1) {
+                        p.setColor(0xFF84B8FF);
+                        c.drawCircle((float) x, (float) y, 4, p);
+                    } else {
+                        p.setColor(0xFF5A6472);
+                        c.drawPoint((float) x, (float) y, p);
+                    }
+                    if (pxPerM > 0.02 && kind >= 1) {
+                        p.setColor(0xFF929CAB); p.setTextSize(11);
+                        c.drawText(mapIdents.get(i), (float) x + 8, (float) y + 4, p);
+                    }
+                }
+            }
+            // the aircraft at the centre, heading up
+            c.save();
+            c.rotate((float) hdg, w / 2f, h / 2f);
+            p.setColor(0xFFFFFFFF); p.setStyle(Paint.Style.FILL);
+            android.graphics.Path tri = new android.graphics.Path();
+            tri.moveTo(w / 2f, h / 2f - 18);
+            tri.lineTo(w / 2f - 10, h / 2f + 14);
+            tri.lineTo(w / 2f, h / 2f + 7);
+            tri.lineTo(w / 2f + 10, h / 2f + 14);
+            tri.close();
+            c.drawPath(tri, p);
+            c.restore();
+            // scale bar, position, nearest airport
+            p.setColor(0xFF929CAB); p.setTextSize(13);
+            c.drawText(String.format(Locale.US, "%.4f, %.4f   HDG %03d°", lat, lon, (int) hdg), 16, h - 120, p);
+            if (!aptInfo.isEmpty()) { p.setColor(0xFF84B8FF); c.drawText(aptInfo, 16, h - 96, p); }
+            double km = 1000.0;               // a 1 km bar, or 10 km zoomed out
+            if (pxPerM < 0.003) km = 10000.0;
+            float barPx = (float) (km * pxPerM);
+            p.setColor(0xFF929CAB); p.setStrokeWidth(2);
+            c.drawLine(16, h - 60, 16 + barPx, h - 60, p);
+            c.drawText(String.format(Locale.US, "%.0f km", km / 1000.0), 16 + barPx + 8, h - 55, p);
+            p.setTextSize(15); p.setColor(0xFFF5C518);
+            c.drawText("MAP — pinch to zoom, MAP to close", 16, 40, p);
+        }
+    }
+
     @Override
-    protected void onResume() { super.onResume(); if (gl != null) gl.onResume(); }
+    protected void onResume() { super.onResume(); if (gl != null) gl.onResume(); if (audio != null) audio.resume(); }
     @Override
-    protected void onPause() { super.onPause(); if (gl != null) gl.onPause(); }
+    protected void onPause() { super.onPause(); if (gl != null) gl.onPause(); if (audio != null) audio.pause(); }
     @Override
-    protected void onDestroy() { super.onDestroy(); if (tts != null) tts.shutdown(); }
+    protected void onDestroy() { super.onDestroy(); if (tts != null) tts.shutdown(); if (audio != null) audio.stop(); }
 
     // ---------------------------------------------------------------- quality picker
     // The six levels, potato to tank. The names and notes mirror the engine's
@@ -265,6 +380,14 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         {"Airbus H145", "Light twin-engine helicopter: five-bladed rotor, Fenestron. The throttle is the collective."},
     };
 
+    // the desktop game's still picture for each aircraft, in the same order
+    // (the desktop has no stills yet for a few: the picture is skipped)
+    static final String[] AIRCRAFT_ASSETS = {
+        "c172.png", "dr400.png", "pa28.png", "bonanza.png", "747.png", "c130.png",
+        "fa18.png", "f4.png", "f22.png", "b2.png", "starship.png", "concorde.png",
+        "sr71.png", "x15.png", "g650.png", "a350.png", "a320.png", "a380.png", "h145.png"
+    };
+
     View buildAircraftPicker() {
         List<String[]> list = new ArrayList<>();
         for (String[] a : AIRCRAFT) list.add(a);
@@ -284,6 +407,19 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         for (int i = 0; i < list.size(); i++) {
             final int idx = i;
             String[] a = list.get(i);
+            // the desktop game's own picture of the aircraft, from its assets
+            try (java.io.InputStream in = getAssets().open("aircraft/" + AIRCRAFT_ASSETS[i])) {
+                Bitmap bm = BitmapFactory.decodeStream(in);
+                ImageView iv = new ImageView(this);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ilp.setMargins(24, 8, 24, 0);
+                iv.setLayoutParams(ilp);
+                iv.setAdjustViewBounds(true);
+                iv.setImageBitmap(bm);
+                iv.setBackgroundColor(0xFF131A24);
+                box.addView(iv);
+            } catch (Exception ignored) { }
             Button b = new Button(this);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -456,7 +592,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             if (now - lastHudUpdate > 100_000_000L) {
                 lastHudUpdate = now;
                 readState();
-                ui.post(() -> { if (hud != null) hud.invalidate(); });
+                ui.post(() -> { if (hud != null) hud.invalidate(); if (map != null) map.invalidate(); });
             }
         }
     }
@@ -479,6 +615,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     class HudView extends View {
         final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint bg = new Paint();
+        // the joystick's knob position while it is held (-1..1 in x and y)
+        float knobX, knobY;
+        // the camera drag's last touch
+        float camLX, camLY;
         HudView(Context c) {
             super(c);
             bg.setColor(0xE6111318);
@@ -487,19 +627,46 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
         @SuppressLint("ClickableViewAccessibility")
         @Override public boolean onTouchEvent(MotionEvent e) {
-            // touch controls: left half = virtual stick (pitch/roll), right half = throttle strip
+            // three regions: the top of the screen drags the camera, the
+            // lower left is the virtual stick, the lower right the throttle
             int w = getWidth(), h = getHeight();
             float x = e.getX(), y = e.getY();
-            if (w / 2.0 > x) {
-                // stick: -1..1 from the centre
-                tPitch = clamp((y - h / 2.0) / (h / 3.0), -1, 1);   // down = pull
-                tRoll = clamp((x - w / 4.0) / (w / 6.0), -1, 1);
+            float bar = getActionBarHeight();
+            if (y < h * 0.32f) {
+                // camera: drag anywhere in the top of the screen
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        camLX = x; camLY = y;
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        camYaw += (x - camLX) * 0.010;
+                        camPitch = clamp(camPitch - (y - camLY) * 0.008, -1.35, 0.9);
+                        camLX = x; camLY = y;
+                        GlBridge.setCam(camYaw, camPitch);
+                        break;
+                }
+            } else if (x < w * 0.55f) {
+                // the stick: the knob's offset from its base centre
+                float cx = w * 0.28f, cy = h - bar - h * 0.28f;
+                float r = Math.min(w, h) * 0.14f;
+                float dx = (float) clamp((x - cx) / r, -1, 1), dy = (float) clamp((y - cy) / r, -1, 1);
+                knobX = dx; knobY = dy;
+                tPitch = clamp(dy, -1, 1);   // down = pull
+                tRoll = clamp(dx, -1, 1);
             } else {
-                // throttle: top of the right strip is full
-                tThrottle = clamp(1.0 - y / (double) h, 0, 1);
+                // throttle: the right edge strip, top full
+                tThrottle = clamp(1.0 - (y - h * 0.32f) / (h * 0.68f), 0, 1);
             }
-            if (e.getAction() == MotionEvent.ACTION_UP) { tPitch = 0; tRoll = 0; }
+            if (e.getActionMasked() == MotionEvent.ACTION_UP
+                    || e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                tPitch = 0; tRoll = 0; knobX = 0; knobY = 0;
+            }
+            invalidate();
             return true;
+        }
+
+        float getActionBarHeight() {
+            return 48 * getResources().getDisplayMetrics().density;
         }
 
         @Override protected void onDraw(Canvas c) {
@@ -536,16 +703,157 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             if (damage > 0.05) c.drawText(String.format(Locale.US, "DAMAGE %d%%", (int) (damage * 100)), w / 2f - 100, h / 2f + 200, p);
             if (paused > 0.5) { p.setColor(0xFFF5C518); c.drawText("PAUSED", w / 2f - 90, 90, p); }
 
+            // the virtual stick, lower left: base ring and the knob
+            float bar = getActionBarHeight();
+            float cx = w * 0.28f, cy = h - bar - h * 0.28f;
+            float r = Math.min(w, h) * 0.14f;
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(3);
+            p.setColor(0x5FFFFFFF);
+            c.drawCircle(cx, cy, r, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xB8E8ECF2);
+            c.drawCircle(cx + knobX * r * 0.8f, cy + knobY * r * 0.8f, r * 0.30f, p);
+            p.setColor(0x7F76808F); p.setTextSize(22);
+            c.drawText("STICK", cx - 27, cy + r + 30, p);
+
+            // the throttle strip, lower right edge
+            float tx = w - 26;
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(2);
+            p.setColor(0x5FFFFFFF);
+            c.drawRect(tx - 30, h * 0.32f, tx, h - bar - 6, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xE6F5C518);
+            float th0 = h - bar - 6, th1 = h * 0.32f;
+            float fillY = (float) (th0 - (th0 - th1) * tThrottle);
+            c.drawRect(tx - 28, fillY, tx - 2, th0 - 2, p);
+            p.setColor(0xFFE8ECF2); p.setTextSize(20);
+            c.save();
+            c.rotate(-90, tx - 46, (th0 + th1) / 2);
+            c.drawText(String.format(Locale.US, "THR %d%%", (int) (tThrottle * 100)),
+                    tx - 46, (th0 + th1) / 2, p);
+            c.restore();
+
             // touch hint
             p.setColor(0x7F76808F);
             p.setTextSize(24);
-            c.drawText("left half: stick (pitch/roll)   right half: throttle strip", 16, h - 20, p);
+            c.drawText("left: stick   right: throttle   top: drag camera", 16, h * 0.10f, p);
         }
 
         void drawBox(Canvas c, float x, float y, float w, float h) {
             bg.setAlpha(0x88);
             c.drawRect(x, y, x + w, y + h, bg);
             bg.setAlpha(255);
+        }
+    }
+
+    // ---------------------------------------------------------------- engine sound
+    // The flight's sound, synthesised from the state the engine reports: the
+    // engine itself by kind (piston buzz, fan whine, rocket roar, rotor
+    // chop), the wind by airspeed, the stall warning's beeper. No samples to
+    // ship — the desktop's recordings could not fit, so the phone carries the
+    // synthesis instead.
+    class EngineSound implements Runnable {
+        static final int SR = 44100, BUF = 2048;
+        Thread th;
+        volatile boolean on, quiet;
+        AudioTrack track;
+        final java.util.Random rnd = new java.util.Random(1);
+
+        void start() {
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_GAME)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build())
+                    .setAudioFormat(new android.media.AudioFormat.Builder()
+                            .setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
+                            .setSampleRate(SR)
+                            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                            .build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(BUF * 4)
+                    .build();
+            track.play();
+            on = true;
+            th = new Thread(this, "fable-audio");
+            th.start();
+        }
+
+        public void run() {
+            while (on) {
+                track.write(synth(BUF), 0, BUF, AudioTrack.WRITE_BLOCKING);
+            }
+        }
+
+        void pause() { quiet = true; if (track != null) track.pause(); }
+        void resume() { quiet = false; if (track != null) track.play(); }
+        void stop() {
+            on = false;
+            if (th != null) { try { th.join(100); } catch (InterruptedException ignored) { } }
+            if (track != null) track.release();
+        }
+
+        float[] synth(int n) {
+            float[] out = new float[n];
+            double ias = 0, n1 = 0, stall = 0, thr = 0;
+            int kind = 0, engOn = 0, paused = 0;
+            double[] s = GlBridge.state();
+            if (s != null && s.length >= 28) {
+                ias = s[0]; n1 = s[17]; stall = s[12]; thr = s[19];
+                engOn = (int) s[18]; kind = (int) s[27]; paused = (int) s[24];
+            }
+            double t0 = 0;   // the buffer's phase carries across calls
+            double wind = 0;
+            for (int i = 0; i < n; i++) {
+                double t = t0 + (double) i / SR;
+                double a = 0;
+                if (engOn == 1) {
+                    switch (kind) {
+                        case 0: {   // piston: a buzz that rises with the throttle
+                            double f = 38 + 62 * thr;
+                            double ph = (t * f) % 1.0;
+                            a += (Math.abs(2 * ph - 1) - 0.5) * (0.10 + 0.16 * thr);
+                            a += Math.sin(2 * Math.PI * 2 * f * t) * 0.05;
+                            break;
+                        }
+                        case 1: {   // turbofan: a whine that follows N1
+                            double f = 170 + 900 * n1;
+                            a += Math.sin(2 * Math.PI * f * t) * (0.05 + 0.13 * n1);
+                            a += Math.sin(4 * Math.PI * f * t) * 0.05 * n1;
+                            double nz = rnd.nextDouble() * 2 - 1;
+                            a += nz * 0.05 * Math.max(0, n1 - 0.25);
+                            break;
+                        }
+                        case 2: case 3: {   // rockets: roar
+                            double nz = rnd.nextDouble() * 2 - 1;
+                            a += nz * (0.20 + 0.35 * thr);
+                            a += Math.sin(2 * Math.PI * 27 * t) * 0.10 * thr;
+                            break;
+                        }
+                        case 4: {   // rotor: blade chop over a turbine whine
+                            double f = 500 + 700 * n1;
+                            double chop = 0.5 + 0.5 * Math.sin(2 * Math.PI * 16 * t);
+                            double nz = rnd.nextDouble() * 2 - 1;
+                            a += nz * chop * 0.16;
+                            a += Math.sin(2 * Math.PI * f * t) * 0.05;
+                            break;
+                        }
+                    }
+                }
+                // wind: filtered noise by airspeed
+                double nz = rnd.nextDouble() * 2 - 1;
+                wind = wind * 0.92 + nz * 0.08;
+                double wv = Math.min(1, ias / 140.0);
+                a += wind * wv * wv * 0.30;
+                // the stall warning's beeper
+                if (stall > 0.3) {
+                    double b = Math.sin(2 * Math.PI * 420 * t) > 0 ? 0.16 : -0.16;
+                    a += b;
+                }
+                if (paused > 0.5 || quiet) a *= 0.05;
+                out[i] = (float) Math.max(-0.6, Math.min(0.6, a));
+            }
+            return out;
         }
     }
 
@@ -655,6 +963,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     }
                 }
                 r.close();
+                // keep the map's copy of the database
+                synchronized (mapIdents) {
+                    mapIdents.clear(); mapLats.clear(); mapLons.clear(); mapKinds.clear();
+                    mapIdents.addAll(idents); mapLats.addAll(lats); mapLons.addAll(lons); mapKinds.addAll(kinds);
+                }
                 // push to the engine
                 String[] idArr = idents.toArray(new String[0]);
                 String[] nmArr = names.toArray(new String[0]);

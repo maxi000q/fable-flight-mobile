@@ -161,7 +161,8 @@ static Vec3 north_at(double lat, double lon) {
   return Vec3{-sin(la) * sin(lo), cos(la), -sin(la) * cos(lo)}.norm();
 }
 
-// Terrain height (m): rolling plains + mountain belts + sea where negative.
+// Terrain height (m): rolling plains + mountain belts, negative under the
+// sea (the water surface itself; the renderer shades it blue by depth).
 // The desktop's real-elevation tiles (terrain.rs) are replaced by this
 // procedural field — the phone-friendly stand-in that still gives mountains,
 // valleys and coastlines, with the airports flattened onto it.
@@ -174,7 +175,13 @@ static double terrain_height(double lat, double lon) {
   }
   double belt = fabs(sin((lat + 25.0 * sin(lon * 0.043)) * PI / 180.0 * 3.0 + 1.2));
   h += (1 - belt) * (1 - belt) * 2600.0;
-  return h > 0 ? h : 0.0;   // sea level at 0
+  return h;
+}
+
+// what the wheels and the sea's surface sit on: the terrain, at sea level
+// or above
+static double ground_height(double lat, double lon) {
+  return max(terrain_height(lat, lon), 0.0);
 }
 
 // ---------------------------------------------------------------- flight
@@ -308,7 +315,7 @@ static void physics(Plane& p, double dt) {
   // integrate attitude about body axes; on the ground, nose-up rotation
   // pitches the body about the wheels (physics of rotating for takeoff)
   double ground_pitch = 0;
-  double agl_now = p.pos.len() - (R_EARTH + terrain_height(p.lat, p.lon));
+  double agl_now = p.pos.len() - (R_EARTH + ground_height(p.lat, p.lon));
   if (p.on_ground && agl_now < 3.0 && V > 8.0) {
     ground_pitch = p.pitch_in * clampd(V / 30.0, 0.2, 1.0) * 0.55;
   }
@@ -351,8 +358,7 @@ static void physics(Plane& p, double dt) {
   p.overspeed = p.ias > s->vne ? 1 : 0;
 
   // ---- ground contact
-  double th = terrain_height(p.lat, p.lon);
-  double ground = R_EARTH + th;
+  double ground = R_EARTH + ground_height(p.lat, p.lon);
   double agl = p.pos.len() - ground;
   p.alt_agl = agl;
   double gear_h = p.gear_down ? 1.6 : 0.5;

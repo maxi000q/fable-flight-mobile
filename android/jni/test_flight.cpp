@@ -19,7 +19,7 @@ int main() {
   g.plane.engine_on = 1;
   g.plane.throttle = 1.0;
   // on the runway, wheels on the ground (the game's spawnAt), not dropped
-  double th = terrain_height(37.6188, -122.3709);
+  double th = ground_height(37.6188, -122.3709);
   g.plane.pos = lla_to_ecef(37.6188, -122.3709, th + 2.8);
   g.plane.front = north_at(37.6188, -122.3709);
   g.plane.up = g.plane.pos.norm();
