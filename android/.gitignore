@@ -1,5 +1,4 @@
 build/
 *.apk
 !FableFlight.apk
-debug.keystore
 idsig

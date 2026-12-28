@@ -6,6 +6,7 @@ package com.fableflight.mobile;
  *  first button press (the old instant-crash path). */
 public final class GlBridge {
     private static boolean loaded = false;
+    private static String loadError = "";
 
     static {
         try {
@@ -13,11 +14,15 @@ public final class GlBridge {
             loaded = true;
         } catch (Throwable t) {
             android.util.Log.e("FableFlight", "native lib unavailable: " + t);
+            loadError = String.valueOf(t);
             loaded = false;
         }
     }
 
     public static boolean isNativeReady() { return loaded; }
+
+    /** Why the native library failed to load, for the failure screen. */
+    public static String loadError() { return loadError.isEmpty() ? "unknown error" : loadError; }
 
     public static boolean init(int acIndex) { return loaded && nativeInit(acIndex); }
     public static void resize(int w, int h) { if (loaded) nativeResize(w, h); }

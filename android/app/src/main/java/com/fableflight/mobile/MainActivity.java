@@ -2,6 +2,7 @@ package com.fableflight.mobile;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
@@ -32,7 +33,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.GZIPInputStream;
 
+import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
 /**
@@ -81,9 +84,27 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     }
 
     void startFlight(int acIndex) {
+        // The engine's renderer needs OpenGL ES 3.0. A device without it gets
+        // a clear message instead of a surface that can never be built.
+        try {
+            int glEs = ((ActivityManager) getSystemService(Context.ACTIVITY_SERVICE))
+                    .getDeviceConfigurationInfo().reqGlEsVersion;
+            if (glEs < 0x00030000) {
+                setContentView(buildFatalError("This device does not support OpenGL ES 3.0, "
+                        + "which Fable Flight's renderer needs. The menus and the quality "
+                        + "picker run, but the flight itself cannot draw."));
+                return;
+            }
+        } catch (Exception ignored) { }
         gl = new GLSurfaceView(this);
         gl.setEGLContextClientVersion(3);
-        gl.setEGLConfigChooser(8, 8, 8, 0, 24, 0);
+        // A forgiving config chooser (pickConfig below): the exact
+        // 8/8/8 + 24-bit-depth request has no match on a few phones, and the
+        // stock chooser then fails to build a surface — a black screen.
+        gl.setEGLConfigChooser(this::pickConfig);
+        // Keep the GL context across a pause: returning to the game resumes
+        // the flight where it was instead of respawning on the runway.
+        gl.setPreserveEGLContextOnPause(true);
         gl.setRenderer(new Renderer(acIndex));
         gl.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
 
@@ -94,7 +115,50 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         FrameLayout root = new FrameLayout(this);
         root.addView(gl);
         root.addView(hud);
+        // the action bar rides on top of the HUD overlay, so its buttons take
+        // their own touches and the rest of the screen stays stick and throttle
+        root.addView(buildActionBar());
         setContentView(root);
+    }
+
+    // ---------------------------------------------------------------- action bar
+    // What the desktop game binds to keys — engine, gear, flaps, brakes,
+    // camera, pause — as a compact strip of buttons along the bottom edge,
+    // each one a GlBridge.action to the native engine. The strip overlays
+    // the HUD view, so its touches never reach the stick or throttle.
+    View buildActionBar() {
+        String[] labels = {"ENGINE", "GEAR", "FLAPS+", "FLAPS-", "BRAKES", "BOOST", "CAM", "PAUSE"};
+        int[] actions = {7, 0, 1, 2, 3, 8, 9, 10};
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(0xC00F131A);
+        bar.setGravity(android.view.Gravity.CENTER);
+        int h = (int) (48 * getResources().getDisplayMetrics().density);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, h, android.view.Gravity.BOTTOM);
+        bar.setLayoutParams(lp);
+        for (int i = 0; i < labels.length; i++) {
+            final int a = actions[i];
+            final String label = labels[i];
+            Button b = new Button(this);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            blp.setMargins(2, 6, 2, 6);
+            b.setLayoutParams(blp);
+            b.setText(labels[i]);
+            b.setTextColor(0xFFE8ECF2);
+            b.setTextSize(12);
+            b.setPadding(4, 4, 4, 4);
+            b.setBackgroundColor(0xFF1C222C);
+            b.setOnClickListener(v -> {
+                GlBridge.action(a);
+                String msg = GlBridge.message();
+                Toast.makeText(this, msg.isEmpty() ? label : msg,
+                        Toast.LENGTH_SHORT).show();
+            });
+            bar.addView(b);
+        }
+        return bar;
     }
 
     @Override
@@ -250,6 +314,108 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         return sc;
     }
 
+    // ---------------------------------------------------------------- EGL config
+    // Best-fit EGL config for the surface: take every config the display
+    // offers and score them — prefer 8-bit colour, a 24-bit depth and the
+    // GLES3 renderable bit — rather than demanding the exact 8/8/8 + depth-24
+    // match the stock chooser asks for, which a few phones simply don't have
+    // (and the game then never gets a surface: a black screen). 0x04 is the
+    // GLES2 renderable bit, 0x40 the GLES3 bit.
+    EGLConfig pickConfig(EGL10 egl, EGLDisplay dpy) {
+        int[] count = new int[1];
+        if (!egl.eglGetConfigs(dpy, null, 0, count) || count[0] == 0) return null;
+        EGLConfig[] configs = new EGLConfig[count[0]];
+        egl.eglGetConfigs(dpy, configs, count[0], count);
+        EGLConfig best = null;
+        int bestScore = -1;
+        for (EGLConfig c : configs) {
+            int renderable = attr(egl, dpy, c, EGL10.EGL_RENDERABLE_TYPE);
+            if ((renderable & 0x04) == 0) continue;   // not renderable by GLES
+            int depth = attr(egl, dpy, c, EGL10.EGL_DEPTH_SIZE);
+            if (depth < 16) continue;                 // the engine depth-tests
+            int r = attr(egl, dpy, c, EGL10.EGL_RED_SIZE);
+            int g = attr(egl, dpy, c, EGL10.EGL_GREEN_SIZE);
+            int b = attr(egl, dpy, c, EGL10.EGL_BLUE_SIZE);
+            int a = attr(egl, dpy, c, EGL10.EGL_ALPHA_SIZE);
+            int score = (r >= 8 && g >= 8 && b >= 8 ? 2 : 0) + (a >= 8 ? 1 : 0)
+                    + (depth >= 24 ? 2 : 0) + ((renderable & 0x40) != 0 ? 4 : 0);
+            if (score > bestScore) { bestScore = score; best = c; }
+        }
+        return best != null ? best : configs[0];
+    }
+
+    static int attr(EGL10 egl, EGLDisplay dpy, EGLConfig c, int name) {
+        int[] out = new int[1];
+        return egl.eglGetConfigAttrib(dpy, c, name, out) ? out[0] : 0;
+    }
+
+    // ---------------------------------------------------------------- failure screens
+    // Both are English and styled like the pickers: what failed, why, and
+    // what to try. They should be unreachable now — the four-ABI, 16 KB
+    // aligned build loads on every device — but if a device ever refuses,
+    // it gets an explanation instead of a black screen.
+    void showEngineFailure() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xFF0F131A);
+        box.setPadding(28, 90, 28, 0);
+
+        TextView title = new TextView(this);
+        title.setText("THE ENGINE COULD NOT START");
+        title.setTextColor(0xFFFF7A5C);
+        title.setTextSize(26);
+        title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        title.setPadding(0, 0, 0, 14);
+        box.addView(title);
+
+        TextView reason = new TextView(this);
+        reason.setText("The native engine failed to load on this device.\n\n"
+                + GlBridge.loadError() + "\n\nPick your quality again to retry.");
+        reason.setTextColor(0xFF929CAB);
+        reason.setTextSize(14);
+        reason.setPadding(0, 0, 0, 24);
+        box.addView(reason);
+
+        Button retry = new Button(this);
+        retry.setText("Back to the quality picker");
+        retry.setTextColor(0xFFE8ECF2);
+        retry.setTextSize(16);
+        retry.setBackgroundColor(0xFF1C222C);
+        retry.setPadding(24, 16, 24, 16);
+        retry.setOnClickListener(v -> {
+            prefs.edit().remove("quality").apply();
+            setContentView(buildQualityPicker());
+        });
+        box.addView(retry);
+
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        setContentView(sc);
+    }
+
+    View buildFatalError(String message) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xFF0F131A);
+        box.setPadding(28, 90, 28, 0);
+        TextView title = new TextView(this);
+        title.setText("FABLE FLIGHT");
+        title.setTextColor(0xFFF5C518);
+        title.setTextSize(38);
+        title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        title.setPadding(0, 0, 0, 4);
+        box.addView(title);
+        TextView body = new TextView(this);
+        body.setText(message);
+        body.setTextColor(0xFF929CAB);
+        body.setTextSize(14);
+        body.setPadding(0, 0, 0, 24);
+        box.addView(body);
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        return sc;
+    }
+
     // ---------------------------------------------------------------- renderer
     class Renderer implements GLSurfaceView.Renderer {
         final int ac;
@@ -258,9 +424,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
         @Override public void onSurfaceCreated(GL10 unused, EGLConfig cfg) {
             if (!GlBridge.init(ac)) {
-                // native side failed to load: show the picker again, not a crash
-                ui.post(() -> Toast.makeText(MainActivity.this,
-                    "Engine unavailable on this device", Toast.LENGTH_LONG).show());
+                // native side failed to load: explain on a screen, not a
+                // toast over a black surface
+                ui.post(() -> showEngineFailure());
                 return;
             }
             GlBridge.setQuality(prefs.getInt("quality", 2));

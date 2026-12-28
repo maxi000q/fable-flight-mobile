@@ -41,9 +41,27 @@ cd android
                     # NDK 27, JDK 17+
 ```
 
-The script compiles the C++ engine with the NDK, the Java layer with javac,
-dexes with d8, packages with aapt2 and signs with apksigner — the same pipeline
-Gradle would run, without Gradle. Output: `android/FableFlight.apk`.
+The toolchain can live anywhere — pass `SDK`, `NDK` and `JDK` through the
+environment (for example `SDK=/opt/android-sdk JDK=/opt/jdk17 ./build.sh`);
+with nothing set, the historical defaults are used. The script compiles the
+C++ engine with the NDK, the Java layer with javac, dexes with d8, packages
+with aapt2 and signs with apksigner — the same pipeline Gradle would run,
+without Gradle. Output: `android/FableFlight.apk`.
+
+Signing uses `android/release.keystore`, which ships in the repository, so
+every build of the game — this machine or any other — signs with the same key
+and installs over an existing copy without an uninstall.
+
+## Device support
+
+The APK ships four ABIs — arm64-v8a, armeabi-v7a, x86_64 and x86 — so every
+phone and every Android emulator finds a library to load. Each library is
+linked with `-Wl,-z,max-page-size=16384` and the manifest sets
+`android:extractNativeLibs="true"`: the native engine loads on 4 KB-page and
+16 KB-page (Android 15+) devices alike, which is what keeps the game off the
+old "engine unavailable" black screen. The EGL surface is chosen by a
+best-fit picker instead of an exact 8/8/8 + depth-24 request, so phones with
+unusual framebuffer layouts still get a surface.
 
 ## Layout
 

@@ -195,11 +195,14 @@ static void physics(Plane& p, double dt) {
   double a_speed = sound_speed(p.alt);
   double mach = V / a_speed;
 
-  // angles
-  Vec3 fwd = p.front, upv = p.up, rightv = fwd.cross(upv);
+  // angles — the desktop's body-frame convention (plane.rs:
+  // atan2(-vb.y, -vb.z)): nose above the velocity is a positive angle of
+  // attack, velocity right of the nose a positive sideslip.
+  // up x front is the aircraft's right (front x up points left).
+  Vec3 fwd = p.front, upv = p.up, rightv = upv.cross(fwd);
   double alpha = 0, beta = 0;
   if (V > 2) {
-    alpha = atan2(v_air.dot(upv), v_air.dot(fwd));
+    alpha = atan2(-v_air.dot(upv), v_air.dot(fwd));
     beta = asin(clampd(v_air.dot(rightv) / V, -1, 1));
   }
   p.alpha = alpha; p.beta = beta; p.mach = mach;
@@ -266,7 +269,13 @@ static void physics(Plane& p, double dt) {
   // forces in ECEF
   Vec3 F = p.front * thrust;
   Vec3 vdir = V > 0.5 ? v_air.norm() : p.front;
-  F = F + p.up * lift - vdir * drag;
+  // Aerodynamic lift stands perpendicular to the airflow, not to the body:
+  // taken along the body's up it leans back with the nose and drags the
+  // takeoff roll to a stop short of flying speed. Project the body up onto
+  // the plane perpendicular to the airflow, in the body's own plane.
+  Vec3 lift_dir = (upv - vdir * upv.dot(vdir));
+  lift_dir = lift_dir.len() > 1e-9 ? lift_dir.norm() : upv;
+  F = F + lift_dir * lift - vdir * drag;
   if (e.kind == 4) F = F + p.up * 0 - p.front * thrust * 0;  // rotor thrust already along front*0
   if (e.kind == 4) { F = F - p.front * thrust; F = F + p.up * thrust; }
   double m = s->mass + p.fuel;
@@ -274,17 +283,26 @@ static void physics(Plane& p, double dt) {
 
   // ---- rotation: handling gains (the desktop model)
   double auth = clampd(qbar / s->q_ref, 0.0, 3.0) * (s->cl_a / 5.0);
-  double roll_rate = p.roll_in * 2.2 * auth;
-  double pitch_rate = (p.pitch_in * 1.1 + (s->alpha_trim - alpha) * 0.55) * auth;
-  double yaw_rate = (p.yaw_in * 0.7 - beta * 0.45) * auth;
+  // level-trim angle of attack (the desktop's alpha_level): hands-off, the
+  // pitch term flies the wing back to the angle of attack that carries the
+  // weight at the current speed, not a fixed one
+  double alpha_level = clampd(
+      (m * G0 / max(qbar * s->wing_area, 1.0) - s->cl0 - cl_flap) / s->cl_a, -0.05, s->alpha_trim);
+  double roll_rate = p.roll_in * 2.2 * auth;                              // right positive
+  double pitch_rate = (p.pitch_in * 1.1 + (alpha_level - alpha) * 0.55) * auth;  // nose up positive
+  double yaw_rate = (p.yaw_in * 0.7 + beta * 0.45) * auth;                 // right positive, weathervane into the slip
   double damp = clampd(3.0 * dt, 0, 1);
-  p.p += (roll_rate - p.p) * damp;
-  p.q += (pitch_rate - p.q) * damp;
-  p.r += (yaw_rate - p.r) * damp;
+  // Body rates about the (front, up, right) axes: a positive turn about the
+  // front axis rolls left, about the up axis yaws right, and about the right
+  // axis pitches down — so the pilot-positive rates above come in with the
+  // signs that make the plane answer the stick the way a pilot expects.
+  p.p += (-roll_rate - p.p) * damp;
+  p.q += (yaw_rate - p.q) * damp;
+  p.r += (-pitch_rate - p.r) * damp;
   if (e.kind == 4) {  // helicopter: cyclic rates slower, yaw from pedals
-    p.p += (p.roll_in * 0.9 - p.p) * damp;
-    p.q += (p.pitch_in * 0.7 - p.q) * damp;
-    p.r += (p.yaw_in * 1.1 - p.r) * damp;
+    p.p += (-p.roll_in * 0.9 - p.p) * damp;
+    p.q += (p.yaw_in * 1.1 - p.q) * damp;
+    p.r += (-p.pitch_in * 0.7 - p.r) * damp;
   }
 
   // integrate attitude about body axes; on the ground, nose-up rotation
@@ -294,9 +312,23 @@ static void physics(Plane& p, double dt) {
   if (p.on_ground && agl_now < 3.0 && V > 8.0) {
     ground_pitch = p.pitch_in * clampd(V / 30.0, 0.2, 1.0) * 0.55;
   }
-  Vec3 w = p.front * p.p + p.up * (p.q + ground_pitch) + rightv * p.r;
+  Vec3 w = p.front * p.p + p.up * p.q + rightv * (p.r - ground_pitch);
   Vec3 nf = (fwd + w.cross(fwd) * dt).norm();
   Vec3 nu = (upv + w.cross(upv) * dt).norm();
+  // On the wheels the undercarriage holds the body's pitch attitude near
+  // level, whatever asked it to rotate (stick, trim or rotation lift):
+  // past ~10 degrees nose-up the tail strikes the runway, past a few
+  // degrees nose-down the nose gear digs in. Clamp the attitude itself.
+  if (p.on_ground && agl_now < 3.0) {
+    double att = asin(clampd(nf.dot(up), -1.0, 1.0));
+    if (att > 0.17 || att < -0.05) {
+      double target = att > 0.17 ? 0.17 : -0.05;
+      double d = att - target;
+      Vec3 body_right = nu.cross(nf).norm();
+      nf = (nf + body_right.cross(nf) * d).norm();
+      nu = (nu + body_right.cross(nu) * d).norm();
+    }
+  }
   Vec3 nr = nf.cross(nu);
   p.front = nf; p.up = nr.cross(nf);
 
@@ -333,9 +365,12 @@ static void physics(Plane& p, double dt) {
       double sink = -p.vel.dot(nup);
       p.vel = p.vel - nup * p.vel.dot(nup);
       if (sink > 4.0) p.damage += (sink - 4.0) * 0.08;
-      // rolling friction + brakes
+      // rolling friction + brakes: a constant deceleration (mu * g), the
+      // rolling resistance of the wheels — not a share of the speed, which
+      // would grow with the roll speed and cap it artificially
       double mu = (p.brakes || p.parking) ? 0.45 : 0.02;
-      if (p.vel.len() > 0.2) p.vel = p.vel * clampd(1.0 - mu * dt, 0.0, 1.0);
+      double roll = mu * G0 * dt;
+      if (p.vel.len() > 0.2) p.vel = p.vel - p.vel.norm() * min(roll, p.vel.len());
     }
     p.on_ground = 1;
   } else {

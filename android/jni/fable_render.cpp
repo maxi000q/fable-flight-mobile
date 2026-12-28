@@ -13,6 +13,7 @@
 #include <vector>
 #include <mutex>
 
+#undef TAG
 #define TAG "FableRender"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -225,6 +226,8 @@ static void init_renderer() {
 
 // aircraft mesh: built once per type — box fuselage + wing planes + fin
 static void build_aircraft_mesh(int idx) {
+  if (R.ac_vao) glDeleteVertexArrays(1, &R.ac_vao);   // a new type drops the old mesh
+  R.ac_vao = 0; R.ac_n = 0;
   const AcSpec* s = &AIRCRAFT[idx];
   std::vector<float> pos;  // x,y,z, nx,ny,nz
   double L = s->cam_dist * 1.1, W = s->span, H = W * 0.16;
@@ -278,18 +281,20 @@ static double last_t = 0;
 static void render_frame(double dt) {
   if (!R.init) init_renderer();
   const QualitySet& qs = g.qs;
+  // physics substeps — every call. When the quality preset caps the frame
+  // rate, a skipped draw must not skip simulated time as well: the flight
+  // advances with each call's own dt, and only the drawing below is gated.
+  if (!g.paused) {
+    int n = g.plane.spec->mass > 100000 ? 4 : 2;
+    for (int i = 0; i < n; i++) physics(g.plane, dt / n);
+  }
   // fps cap by quality (Potato/VeryLow: 30, Low/Medium: 60, High/Ultra: none)
   if (qs.fps_cap > 0) {
     static double carry = 0;
     carry += dt;
     double want = 1.0 / qs.fps_cap;
-    if (carry < want) return;   // this frame is too early: skip it
-    carry = 0;
-  }
-  // physics substeps
-  if (!g.paused) {
-    int n = g.plane.spec->mass > 100000 ? 4 : 2;
-    for (int i = 0; i < n; i++) physics(g.plane, dt / n);
+    if (carry < want) return;   // too early to draw: skip only the draw
+    carry = max(carry - want, 0.0);
   }
   {
     std::lock_guard<std::mutex> lk(g.db_mutex);
@@ -387,6 +392,7 @@ static void render_frame(double dt) {
 extern "C" {
 
 JNIEXPORT jboolean JNICALL Java_com_fableflight_mobile_GlBridge_nativeInit(JNIEnv*, jobject, jint acIndex) {
+  if (acIndex < 0 || acIndex >= N_AIRCRAFT) acIndex = 0;   // a stale pref can never crash the engine
   // reset the flight state in place (Game holds a mutex: not copyable)
   g.plane = Plane();
   g.nearest_apt = -1; g.apt_dist = 0; g.apt_bearing = 0;
@@ -516,10 +522,23 @@ JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeAddAirports(JN
   g.airports.reserve(n);
   for (int i = 0; i < n; i++) {
     Airport a;
-    a.ident = env->GetStringUTFChars((jstring)env->GetObjectArrayElement(idents, i), nullptr);
-    a.name = env->GetStringUTFChars((jstring)env->GetObjectArrayElement(names, i), nullptr);
+    // The database is 63k rows: take the strings, free the local refs as we
+    // go (126k live refs would overflow ART's 51200-entry local reference
+    // table — "local reference table overflow" — and kill the call).
+    jstring jid = (jstring)env->GetObjectArrayElement(idents, i);
+    jstring jnm = (jstring)env->GetObjectArrayElement(names, i);
+    if (jid) {
+      const char* c = env->GetStringUTFChars(jid, nullptr);
+      if (c) { a.ident = c; env->ReleaseStringUTFChars(jid, c); }
+    }
+    if (jnm) {
+      const char* c = env->GetStringUTFChars(jnm, nullptr);
+      if (c) { a.name = c; env->ReleaseStringUTFChars(jnm, c); }
+    }
     a.lat = la[i]; a.lon = lo[i]; a.kind = kd[i]; a.rwys = nr[i]; a.longest = lg[i];
-    g.airports.push_back(a);
+    g.airports.push_back(std::move(a));
+    env->DeleteLocalRef(jid);
+    env->DeleteLocalRef(jnm);
   }
   env->ReleaseDoubleArrayElements(lats, la, JNI_ABORT);
   env->ReleaseDoubleArrayElements(lons, lo, JNI_ABORT);
