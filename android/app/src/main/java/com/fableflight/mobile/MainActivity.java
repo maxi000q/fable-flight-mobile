@@ -195,6 +195,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             return;
         }
 
+        // The airport database loads here, at boot — the globe, the map and
+        // the flight all read it, and nothing waited for a first flight to
+        // fill it (the globe used to spin empty forever)
+        loadAirports();
+
         showMainMenu();
     }
 
@@ -421,11 +426,21 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         void setPickListener(java.util.function.BiConsumer<Double, Double> l) { pickListener = l; }
 
         void buildDots() {
-            int w = Math.max(getWidth(), 1080), h = (int) (w / 2.0);
+            synchronized (mapIdents) {
+                if (mapIdents.isEmpty()) {
+                    // the database is still loading at boot: check again in half a second
+                    ui.postDelayed(this::buildDots2, 500);
+                    return;
+                }
+            }
+            buildDots2();
+        }
+
+        void buildDots2() {
+            int w = 2160, h = w / 2;
             Bitmap bm = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
             Canvas c = new Canvas(bm);
             c.drawColor(0xFF0A0E14);
-            Paint p = new Paint();
             Paint grid = new Paint();
             grid.setColor(0x14324A5E);
             grid.setStrokeWidth(1);
@@ -441,21 +456,35 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             // the equator
             grid.setColor(0x28F5C518);
             c.drawLine(0, h / 2f, w, h / 2f, grid);
+            // the airports: bright dots, big enough to read the world's shape.
+            // The small ones as batched 2x2 point clusters (one drawPoints a
+            // quarter), the large ones as gold circles
+            Paint big = new Paint(Paint.ANTI_ALIAS_FLAG);
+            Paint small = new Paint();
+            big.setColor(0xFFF5C518);   // large: gold
+            small.setColor(0xFF6E89AC);  // small: steel blue
             synchronized (mapIdents) {
-                float[] land = new float[mapIdents.size() * 2];
-                float[] sea = new float[mapIdents.size() * 2];
-                int nl = 0, ns = 0;
-                for (int i = 0; i < mapIdents.size(); i++) {
+                int n = mapIdents.size();
+                float[] pts = new float[n * 2];
+                int np = 0;
+                java.util.List<float[]> bigList = new ArrayList<>();
+                for (int i = 0; i < n; i++) {
                     double la = mapLats.get(i), lo = mapLons.get(i);
                     float x = (float) ((lo + 180) / 360 * w);
                     float y = (float) ((90 - la) / 180 * h);
-                    if (mapKinds.get(i) >= 1) { land[nl++] = x; land[nl++] = y; }
-                    else { sea[ns++] = x; sea[ns++] = y; }
+                    if (mapKinds.get(i) >= 1) {
+                        bigList.add(new float[]{ x, y });
+                    } else {
+                        pts[np++] = x; pts[np++] = y;
+                    }
                 }
-                p.setColor(0xFF5A6F8A);
-                c.drawPoints(Arrays.copyOf(land, nl), p);
-                p.setColor(0xFF3D4A5C);
-                c.drawPoints(Arrays.copyOf(sea, ns), p);
+                float[] p2 = Arrays.copyOf(pts, np);
+                for (float dx : new float[]{ 0, 1 }) for (float dy : new float[]{ 0, 1 }) {
+                    float[] shifted = new float[np];
+                    for (int k = 0; k < np; k += 2) { shifted[k] = p2[k] + dx; shifted[k + 1] = p2[k + 1] + dy; }
+                    c.drawPoints(shifted, small);
+                }
+                for (float[] xy : bigList) c.drawCircle(xy[0], xy[1], 2.4f, big);
             }
             dots = bm;
             ui.post(this::invalidate);
@@ -1765,7 +1794,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     // ---------------------------------------------------------------- airports database
     // The desktop game's airports.tsv.gz (OurAirports, public domain), the same
     // file: only the ident/name/lat/lon/runway columns a phone needs.
+    // Loaded once at boot: the globe, the map and every flight read it.
+    boolean airportsLoadedOnce = false;
     void loadAirports() {
+        if (airportsLoadedOnce) return;
+        airportsLoadedOnce = true;
         net.execute(() -> {
             try {
                 java.io.InputStream gz = getAssets().open("airports.tsv.gz");

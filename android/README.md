@@ -26,10 +26,21 @@ or was replaced by the phone-friendly service that does the same job.
 | OpenXR VR | Phone gyro camera (no headset needed) |
 | Multiplayer relays | Not carried over in this build (see Roadmap) |
 
-The aircraft are drawn per type: fuselage tube, swept tapered wings, tailplane,
-fin(s), engine pods and prop discs per the real geometry, each part in its
-livery colour — a 747 looks like a 747, the Blackbird is black, the H145
-carries its rotor disc. The touch controls are a virtual stick (lower left,
+The whole scene is drawn in a **local tangent frame centred on the aircraft**
+(camera-relative): ECEF coordinates are six-million-metre doubles whose last
+float bits are half-metre steps, so vertices drawn directly jitter — in the
+local frame every coordinate the GPU sees is exact, the terrain grid is
+dense near the aircraft (250 m cells within 4 km) and coarse far out (4 km
+cells to the horizon), the land is slope-shaded from the mesh's own
+derivatives (mountains fold with the sun), the sea carries the sun's glint,
+and the runway pad has threshold bars and centreline dashes.
+
+The aircraft are drawn per type: a fuselage with a proper nose cone and
+tail cone, the cockpit's dark windows band, swept tapered wings with
+dihedral and winglets, the fin(s) in the airline's accent, engine pods on
+pylons with dark intakes, the C-130's four-blade props, the H145's
+five-blade rotor and Fenestron, and the landing gear — which folds away
+with the gear lever. The touch controls are a virtual stick (lower left,
 with its knob drawn), a throttle strip (lower right, with its fill), a
 camera drag (the top of the screen orbits the chase camera) and the action
 bar (engine, gear, flaps, brakes, boost, camera, map, pause).
