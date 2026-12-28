@@ -59,9 +59,11 @@ phone and every Android emulator finds a library to load. Each library is
 linked with `-Wl,-z,max-page-size=16384` and the manifest sets
 `android:extractNativeLibs="true"`: the native engine loads on 4 KB-page and
 16 KB-page (Android 15+) devices alike, which is what keeps the game off the
-old "engine unavailable" black screen. The EGL surface is chosen by a
-best-fit picker instead of an exact 8/8/8 + depth-24 request, so phones with
-unusual framebuffer layouts still get a surface.
+old "engine unavailable" black screen. The C++ runtime is linked statically
+into the engine (`-static-libstdc++`), so the library carries no dependency
+the APK does not itself ship — not even `libc++_shared.so`. The EGL surface
+is chosen by a best-fit picker instead of an exact 8/8/8 + depth-24 request,
+so phones with unusual framebuffer layouts still get a surface.
 
 ## Layout
 

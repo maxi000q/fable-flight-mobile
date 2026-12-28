@@ -43,7 +43,13 @@ for TARGET in aarch64-linux-android armv7a-linux-androideabi x86_64-linux-androi
   API=27
   ABI=${ABIS[$TARGET]}
   mkdir -p $BUILD/lib/$ABI
+  # -static-libstdc++: link the C++ runtime into the engine itself. The NDK's
+  # default links libc++_shared.so, which then has to be shipped in the APK
+  # as a second .so — leaving it out is an UnsatisfiedLinkError at load time
+  # ("library libc++_shared.so not found") on every device. One library, no
+  # external dependencies, no version mismatches.
   $CC/clang++ --target=$TARGET$API -std=c++17 -O2 -fPIC \
+    -static-libstdc++ \
     -Wl,-z,max-page-size=16384 \
     -Ijni jni/fable_render.cpp -shared \
     -o $BUILD/lib/$ABI/libfableflight.so \
