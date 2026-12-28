@@ -232,6 +232,11 @@ static void build_terrain_ring(int lod) {
 // on the field, which the quality presets never drop.
 static void build_runway() {
   R.rw_n = 0;
+  // the database is loaded by a worker thread: hold its lock while the
+  // nearest airport and its row are read, or the read can race the loader's
+  // push_back (a reallocated vector under the renderer's feet — the crash
+  // seconds after launch, just when the airport load finished)
+  std::lock_guard<std::mutex> lk(g.db_mutex);
   if (g.nearest_apt < 0 || g.nearest_apt >= (int)g.airports.size()) { R.rw_apt = -1; return; }
   if (R.rw_apt == g.nearest_apt) return;          // unchanged since the last build
   R.rw_apt = g.nearest_apt;
@@ -582,6 +587,7 @@ static void render_frame(double dt) {
     std::lock_guard<std::mutex> lk(g.db_mutex);
     find_nearest();
   }
+  update_traffic(dt);
   if ((g.frames & 15) == 0) {
     build_terrain_ring(qs.terrain_lod);
     if (!R.terrain_pos.empty()) {
@@ -711,6 +717,34 @@ static void render_frame(double dt) {
     glBindVertexArray(0);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
+  }
+
+  // the AI traffic: the same airliner mesh at each traffic position, scaled
+  // small with distance — the multiplayer stand-in the quality preset asks
+  for (const Traffic& t : g.traffic) {
+    Vec3 tp = lla_to_ecef(t.lat, t.lon, t.alt);
+    double d = (tp - eye).len();
+    if (d > 90000.0) continue;
+    double hdg = t.hdg * PI / 180.0;
+    Vec3 tup = tp.norm();
+    Vec3 te = east_at(t.lat, t.lon), tn = north_at(t.lat, t.lon);
+    Vec3 tf = (tn * cos(hdg) + te * sin(hdg)).norm();
+    Vec3 tr = tup.cross(tf);
+    double sc = 30.0;   // a 747-sized silhouette, however far away it is
+    float m[16] = { (float)(tr.x * sc), (float)(tup.x * sc), (float)(-tf.x * sc), 0,
+                    (float)(tr.y * sc), (float)(tup.y * sc), (float)(-tf.y * sc), 0,
+                    (float)(tr.z * sc), (float)(tup.z * sc), (float)(-tf.z * sc), 0,
+                    (float)tp.x, (float)tp.y, (float)tp.z, 1 };
+    glUseProgram(R.obj_p);
+    glUniformMatrix4fv(loc(R.obj_p, "uVP"), 1, GL_FALSE, vp);
+    glUniformMatrix4fv(loc(R.obj_p, "uModel"), 1, GL_FALSE, m);
+    glUniform3f(loc(R.obj_p, "uEye"), (float)eye.x, (float)eye.y, (float)eye.z);
+    glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
+    glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
+    glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, 1);
+    glBindVertexArray(R.ac_vao);
+    glDrawArrays(GL_TRIANGLES, 0, R.ac_n);
+    glBindVertexArray(0);
   }
   g.frames++;
 }
@@ -884,6 +918,26 @@ JNIEXPORT jstring JNICALL Java_com_fableflight_mobile_GlBridge_nativeAircraftInf
   char buf[600];
   snprintf(buf, sizeof buf, "%s|%s|%s", a.name, a.blurb, a.id);
   return env->NewStringUTF(buf);
+}
+
+// the AI traffic, flattened for the HUD and the map: lat, lon, alt, hdg, kt
+// per aircraft, as many as the quality preset flies
+JNIEXPORT jdoubleArray JNICALL Java_com_fableflight_mobile_GlBridge_nativeTraffic(JNIEnv* env, jobject) {
+  std::lock_guard<std::mutex> lk(g.db_mutex);
+  int n = (int)g.traffic.size();
+  jdoubleArray a = env->NewDoubleArray(n * 5);
+  if (!a) return nullptr;
+  if (n == 0) return a;
+  std::vector<double> flat(n * 5);
+  for (int i = 0; i < n; i++) {
+    flat[i * 5 + 0] = g.traffic[i].lat;
+    flat[i * 5 + 1] = g.traffic[i].lon;
+    flat[i * 5 + 2] = g.traffic[i].alt;
+    flat[i * 5 + 3] = g.traffic[i].hdg;
+    flat[i * 5 + 4] = g.traffic[i].kt;
+  }
+  env->SetDoubleArrayRegion(a, 0, n * 5, flat.data());
+  return a;
 }
 
 }  // extern "C"

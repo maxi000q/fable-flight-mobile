@@ -39,8 +39,9 @@ int main() {
     if (tris < 100 || !finite) fails++;
   }
 
-  // ---- the frame path: spawn, quality High (clouds on), 10 s of frames,
-  // the camera dragged around — terrain, water, clouds and uniforms all run
+  // ---- the frame path: spawn, quality High (clouds and traffic on), 10 s
+  // of frames, the camera dragged around — terrain, water, clouds, the AI
+  // traffic and the uniforms all run
   Java_com_fableflight_mobile_GlBridge_nativeSetQuality(nullptr, nullptr, 4);
   Java_com_fableflight_mobile_GlBridge_nativeSpawnAt(nullptr, nullptr, 37.6188, -122.3709, 70.0, 2.0);
   Java_com_fableflight_mobile_GlBridge_nativeResize(nullptr, nullptr, 800, 600);
@@ -49,6 +50,19 @@ int main() {
   for (int k = 0; k < 600; k++) {
     if (k == 300) Java_com_fableflight_mobile_GlBridge_nativeSetCam(nullptr, nullptr, 1.1, 0.4);
     Java_com_fableflight_mobile_GlBridge_nativeRender(nullptr, nullptr, 1.0 / 60.0);
+  }
+  // the AI traffic must have been laid out, flying and finite
+  if (g.traffic.empty() || g.traffic.size() != 8) {   // High preset flies 8
+    printf("FAIL: AI traffic %zu (want 8)\n", g.traffic.size());
+    fails++;
+  }
+  for (const Traffic& t : g.traffic) {
+    if (!std::isfinite(t.lat + t.lon + t.alt + t.hdg + t.kt) || t.lat > 90 || t.lat < -90
+        || t.lon > 180 || t.lon < -180) {
+      printf("FAIL: traffic %s is not on the planet\n", t.callsign.c_str());
+      fails++;
+      break;
+    }
   }
   double state = g.plane.pos.x + g.plane.pos.y + g.plane.pos.z + g.plane.alt
                  + g.plane.ias + g.plane.heading + g.plane.g_load;

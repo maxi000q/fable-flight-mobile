@@ -36,6 +36,7 @@ public final class GlBridge {
         if (loaded) nativeSpawnAt(la, lo, hdg, alt);
     }
     public static double[] state() { return loaded ? nativeState() : null; }
+    public static double[] traffic() { return loaded ? nativeTraffic() : new double[0]; }
     public static String aptInfo() { return loaded ? nativeAptInfo() : ""; }
     public static String message() { return loaded ? nativeMessage() : ""; }
     public static void setWeather(double wd, double wk, double g, double v, double t, double d, double q) {
@@ -69,6 +70,7 @@ public final class GlBridge {
                                                 double[] lons, int[] kinds, int[] nrwys, double[] longest);
     private static native int nativeAircraftCount();
     private static native String nativeAircraftInfo(int i);   // name|blurb|id
+    private static native double[] nativeTraffic();           // lat,lon,alt,hdg,kt per aircraft
 
     private GlBridge() {}
 }

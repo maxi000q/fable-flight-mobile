@@ -131,6 +131,46 @@ struct Game {
 };
 static Game g;
 
+// ---------------------------------------------------------------- AI traffic
+// The multiplayer stand-in: the desktop's relays need servers; a phone
+// carries AI aircraft instead — a circuit of airliners around the player
+// at cruise altitudes, flying simple holds, respawned when they drift far.
+// The quality preset's traffic_n sets how many.
+static void update_traffic(double dt) {
+  Plane& p = g.plane;
+  int want = clampd(g.qs.traffic_n, 0, 12);
+  while ((int)g.traffic.size() < want) {
+    Traffic t;
+    double ang = (double)(g.traffic.size() * 2.4);
+    double d = 25000.0 + 18000.0 * ((g.traffic.size() * 7) % 5) / 4.0;
+    t.lat = p.lat + cos(ang) * d / 111000.0;
+    t.lon = p.lon + sin(ang) * d / (111000.0 * cos(p.lat * PI / 180.0));
+    t.alt = 2400.0 + 2900.0 * ((g.traffic.size() * 11) % 4);
+    t.hdg = fmod(340.0 + g.traffic.size() * 137.0, 360.0);
+    t.kt = 240.0 + ((g.traffic.size() * 29) % 90);
+    char cs[16];
+    snprintf(cs, sizeof cs, "FBL%02d", (int)g.traffic.size() + 1);
+    t.callsign = cs;
+    g.traffic.push_back(t);
+  }
+  while ((int)g.traffic.size() > want) g.traffic.pop_back();
+  for (auto& t : g.traffic) {
+    // fly the heading, bank slowly around a wandered course
+    t.hdg = fmod(t.hdg + sin(g.t * 0.02 + t.kt) * dt * 8.0, 360.0);
+    double v = t.kt * KT;
+    t.lat += cos(t.hdg * PI / 180.0) * v * dt / 111000.0;
+    t.lon += sin(t.hdg * PI / 180.0) * v * dt / (111000.0 * cos(t.lat * PI / 180.0));
+    t.alt += sin(g.t * 0.05 + t.kt) * dt * 90.0;
+    // keep them near the player
+    double d = hypot((t.lat - p.lat) * 111000.0, (t.lon - p.lon) * 111000.0 * cos(p.lat * PI / 180.0));
+    if (d > 60000.0) {   // respawned opposite the player, coming the other way
+      t.lat = p.lat - (t.lat - p.lat) * 0.9;
+      t.lon = p.lon - (t.lon - p.lon) * 0.9;
+      t.hdg = fmod(t.hdg + 180.0, 360.0);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- atmosphere
 static double air_density(double alt) {
   if (alt < 11000) return 1.225 * pow(1 - 6.5e-3 * alt / 288.15, 4.2561);
