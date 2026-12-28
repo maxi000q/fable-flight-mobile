@@ -24,7 +24,9 @@ or was replaced by the phone-friendly service that does the same job.
 | egui menus and HUD | Java views: same structure, same English text |
 | wgpu renderer (Vulkan/DX12, ray queries) | GLES3 renderer: sky dome, sun, terrain rings, depth-shaded water, clouds, runway pads at the airports, per-type aircraft silhouettes with liveries |
 | OpenXR VR | Phone gyro camera (no headset needed) |
-| Multiplayer relays | Not carried over in this build (see Roadmap) |
+| Multiplayer relays | Not carried over: the AI traffic stands in offline |
+| The hangar's FGAddon downloads | The same catalogue and packages, downloaded over the phone's network, unpacked and flown with our flight model at the package's own numbers, drawn with its own .ac mesh |
+| The streamed world (Esri imagery + AWS terrain) | The same two feeds, fetched and cached by Java, drawn textured by the engine |
 
 The whole scene is drawn in a **local tangent frame centred on the aircraft**
 (camera-relative): ECEF coordinates are six-million-metre doubles whose last
@@ -103,6 +105,15 @@ The Rust desktop game this port carries over remains the reference: `src/`,
 `assets/`, `docs/` are untouched. The port rewrites nothing it could reuse:
 every number in `aircraft_data.hpp` is read out of the desktop source, not
 retyped.
+
+## The aircraft
+
+Eleven of the nineteen fly as the desktop game's own 3D models, verbatim:
+the `assets/*.bin.gz` meshes (a320, a350, b2, concorde, f22, f4, fa18,
+g650, sr71, starship, x15 — 66 MB uncompressed, shipped in the APK's
+`assets/models/`), parsed by the same FFAC reader the desktop uses and
+concatenated piece by piece into the engine's mesh. The rest keep the
+procedural silhouette the port draws.
 
 ## Roadmap
 

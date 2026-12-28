@@ -68,9 +68,27 @@ public final class GlBridge {
     private static native void nativeSetCam(double yaw, double pitch);
     private static native void nativeAddAirports(String[] idents, String[] names, double[] lats,
                                                 double[] lons, int[] kinds, int[] nrwys, double[] longest);
+    public static void setAssets(Object mgr) { if (loaded) nativeSetAssets(mgr); }
+    public static void queueImgTile(int z, int x, int y, int[] pixels, int w, int h) {
+        if (loaded) nativeQueueImgTile(z, x, y, pixels, w, h);
+    }
+    public static void queueElevTile(int z, int x, int y, float[] heights, int n) {
+        if (loaded) nativeQueueElevTile(z, x, y, heights, n);
+    }
+
     private static native int nativeAircraftCount();
     private static native String nativeAircraftInfo(int i);   // name|blurb|id
     private static native double[] nativeTraffic();           // lat,lon,alt,hdg,kt per aircraft
+    public static void addExternal(String name, String blurb, double[] spec, float[] mesh) {
+        if (loaded) nativeAddExternal(name, blurb, spec, mesh);
+    }
+    public static void clearExternals() { if (loaded) nativeClearExternals(); }
+
+    private static native void nativeSetAssets(Object mgr);
+    private static native void nativeAddExternal(String name, String blurb, double[] spec, float[] mesh);
+    private static native void nativeClearExternals();
+    private static native void nativeQueueImgTile(int z, int x, int y, int[] pixels, int w, int h);
+    private static native void nativeQueueElevTile(int z, int x, int y, float[] heights, int n);
 
     private GlBridge() {}
 }

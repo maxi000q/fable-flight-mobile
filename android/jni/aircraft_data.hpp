@@ -89,4 +89,5 @@ static const AcSpec AIRCRAFT[] = {
    1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
 };
 static const int N_AIRCRAFT = 19;
+
 } // namespace fable

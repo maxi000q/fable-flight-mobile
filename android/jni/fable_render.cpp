@@ -122,14 +122,16 @@ void main(){
 static const char* FS_OBJ = R"(#version 300 es
 precision mediump float;
 in vec3 vN; in vec3 vC; in float vDist;
-uniform vec3 uSun; uniform float uTod; uniform vec4 uCol;
+uniform vec3 uSun; uniform vec4 uCol; uniform float uTod;
+uniform sampler2D uSamp; uniform float uTex;
 out vec4 o;
 void main(){
   float day = clamp(sin(uTod * 3.14159 / 12.0) + 0.2, 0.0, 1.0);
   vec3 n = normalize(vN);
   float l = 0.5 + 0.5 * clamp(dot(n, normalize(uSun)), 0.0, 1.0);
   l += 0.12 * pow(clamp(dot(n, normalize(uSun)), 0.0, 1.0), 8.0);
-  o = vec4(uCol.rgb * vC * l * mix(0.28, 1.0, day), uCol.a);
+  vec3 base = uTex > 0.5 ? texture(uSamp, vC.xy).rgb : vC;
+  o = vec4(uCol.rgb * base * l * mix(0.28, 1.0, day), uCol.a);
 })";
 
 // ---------------------------------------------------------------- GL helpers
@@ -200,6 +202,128 @@ static Vec3 to_local(const Frame& f, const Vec3& p) {
 }
 static Vec3 dir_local(const Frame& f, const Vec3& d) {
   return Vec3{ d.dot(f.e), d.dot(f.u), d.dot(f.n) };
+}
+
+
+// ---------------------------------------------------------------- real models
+// The desktop game's own aircraft models, verbatim: the FFAC .bin format
+// (a320.bin, a350.bin, ... — one mesh per piece, 13-float vertices with
+// position, normal, colour and material, then indices). The models ship
+// uncompressed in the APK's assets/models/ and are read through the
+// Android AssetManager; every piece is concatenated into one mesh in the
+// body frame the desktop uses (+x right, +y up, -z forward), so the phone
+// draws the same shape the PC draws.
+struct PieceIn { Vec3 pivot, axis; float angle; std::vector<float> v; std::vector<uint32_t> i; };
+
+static bool load_ffac_model(const uint8_t* data, size_t len, std::vector<PieceIn>* out) {
+  auto rd32 = [&](size_t& at) { uint32_t v; memcpy(&v, data + at, 4); at += 4; return v; };
+  auto rdf = [&](size_t& at) { float v; memcpy(&v, data + at, 4); at += 4; return v; };
+  size_t at = 0;
+  if (len < 12 || memcmp(data, "FFAC", 4) != 0) return false;
+  at = 4;                                  // past the magic
+  uint32_t version = rd32(at);
+  if (version != 1 && version != 2) return false;
+  uint32_t n = rd32(at);
+  for (uint32_t p = 0; p < n && at < len; p++) {
+    uint32_t nl = rd32(at);
+    if (at + nl > len) return false;
+    at += nl;   // the piece's name (pieces are concatenated regardless)
+    PieceIn piece;
+    piece.pivot = Vec3{ rdf(at), rdf(at), rdf(at) };
+    piece.axis = Vec3{ rdf(at), rdf(at), rdf(at) };
+    piece.angle = rdf(at);
+    uint32_t nv = rd32(at);
+    piece.v.reserve(nv * 13);
+    for (uint32_t k = 0; k < nv; k++) {
+      for (int t = 0; t < 13; t++) piece.v.push_back(rdf(at));
+      if (version == 2) { rdf(at); rdf(at); }   // uv (the paint uses it)
+    }
+    uint32_t ni = rd32(at);
+    piece.i.reserve(ni);
+    for (uint32_t k = 0; k < ni; k++) piece.i.push_back(rd32(at));
+    out->push_back(std::move(piece));
+  }
+  return true;
+}
+
+// turn the pieces into one 36-byte-stride mesh (pos, nrm, col)
+static void ffac_to_mesh(const std::vector<PieceIn>& pieces, std::vector<float>& v) {
+  for (const PieceIn& p : pieces) {
+    // vertices: 13 floats = pos(3) nrm(3) col(3) mat(4)
+    for (uint32_t idx : p.i) {
+      if ((size_t)idx * 13 + 9 > p.v.size()) continue;
+      float x = p.v[idx * 13 + 0], y = p.v[idx * 13 + 1], z = p.v[idx * 13 + 2];
+      float nx = p.v[idx * 13 + 3], nyy = p.v[idx * 13 + 4], nz = p.v[idx * 13 + 5];
+      float r = p.v[idx * 13 + 6], g = p.v[idx * 13 + 7], b = p.v[idx * 13 + 8];
+      // the desktop's body frame is the mesh's frame already
+      v.push_back(x); v.push_back(y); v.push_back(z);
+      v.push_back(nx); v.push_back(nyy); v.push_back(nz);
+      v.push_back(r); v.push_back(g); v.push_back(b);
+    }
+  }
+}
+
+// whether a spec's aircraft ships a real model in the APK's assets
+static const char* MODEL_ASSET(const AcSpec* s) {
+  static const char* ids[] = { "a320","a350","b2","concorde","f22","f4","fa18","g650","sr71","starship","x15" };
+  for (const char* id : ids) if (!strcmp(s->id, id)) return id;
+  return nullptr;
+}
+
+static AAssetManager* g_assets = nullptr;
+
+// ---------------------------------------------------------------- imagery world
+// The desktop streams its world from the same two feeds (world.rs):
+// Esri World Imagery tiles and AWS terrain tiles. The Java layer fetches
+// and decodes both and queues them here; the GL thread drains the queue at
+// frame start (GL objects belong to it), builds each tile's mesh in the
+// local frame, and the terrain underneath turns into satellite imagery.
+struct ImgTile {
+  int z, x, y;
+  GLuint tex = 0;
+  GLuint vao = 0, vbo = 0; GLsizei n = 0;
+};
+struct ElevTile { int z, x, y; std::vector<float> h; };   // heights, metres
+
+struct World {
+  std::vector<ImgTile> img;
+  std::vector<ElevTile> elev;
+  // the queues the Java threads fill (mutex-guarded; GL drains)
+  std::mutex mu;
+  struct PendingImg { int z, x, y; std::vector<uint8_t> rgba; int w, h; };
+  struct PendingElev { int z, x, y; std::vector<float> h; };
+  std::vector<PendingImg> pq_img;
+  std::vector<PendingElev> pq_elev;
+} W;
+
+// tile maths: Web Mercator, the scheme both feeds use
+static double tile_x_to_lon(int z, double x) { return x / (1 << z) * 360.0 - 180.0; }
+static double tile_y_to_lat(int z, double y) {
+  double n = PI - 2.0 * PI * y / (1 << z);
+  return atan(sinh(n)) * 180.0 / PI;
+}
+static double lon_to_tile_x(int z, double lon) { return (lon + 180.0) / 360.0 * (1 << z); }
+static double lat_to_tile_y(int z, double lat) {
+  double la = lat * PI / 180.0;
+  return (1.0 - log(tan(la) + 1.0 / cos(la)) / PI) / 2.0 * (1 << z);
+}
+
+// a height for a lat/lon: the elevation cache when its tiles cover the
+// point (bilinear), the procedural field otherwise
+static double real_height(double lat, double lon) {
+  int z = 11;
+  double tx = lon_to_tile_x(z, lon), ty = lat_to_tile_y(z, lat);
+  int x = (int)floor(tx), y = (int)floor(ty);
+  for (const ElevTile& e : W.elev) {
+    if (e.z != z || e.x != x || e.y != y) continue;
+    double fx = (tx - x) * 255.0, fy = (ty - y) * 255.0;
+    int ix = clampd(fx, 0, 255), iy = clampd(fy, 0, 255);
+    int ix1 = min(ix + 1, 255), iy1 = min(iy + 1, 255);
+    double a = e.h[iy * 256 + ix], b = e.h[iy * 256 + ix1],
+           c = e.h[iy1 * 256 + ix], d = e.h[iy1 * 256 + ix1];
+    return lerp(lerp(a, b, fx - ix), lerp(c, d, fy - iy), fy - iy);
+  }
+  return terrain_height(lat, lon);
 }
 
 // ---------------------------------------------------------------- render state
@@ -329,6 +453,30 @@ static void build_aircraft_mesh(int idx, bool gearDown) {
   R.ac_n = 0;
   const AcSpec* s = &AIRCRAFT[idx];
   const char* id = s->id;
+  // The desktop game's own model, verbatim, when the type ships one: read
+  // from the APK's assets through the Android AssetManager and concatenate
+  // the pieces into one mesh. The procedural silhouette below stands in
+  // for the types the desktop builds in code (and until the assets are set).
+  if (g_assets && MODEL_ASSET(s)) {
+    char path[64];
+    snprintf(path, sizeof path, "models/%s.bin", MODEL_ASSET(s));
+    AAsset* a = AAssetManager_open(g_assets, path, AASSET_MODE_BUFFER);
+    if (a) {
+      const uint8_t* data = (const uint8_t*)AAsset_getBuffer(a);
+      size_t len = (size_t)AAsset_getLength(a);
+      std::vector<PieceIn> pieces;
+      std::vector<float> v;
+      if (load_ffac_model(data, len, &pieces)) ffac_to_mesh(pieces, v);
+      if (!v.empty()) {
+        upload_obj_mesh(v, R.ac_vao, R.ac_vbo, R.ac_n);
+        LOGI("%s: the desktop model, %d triangles", id, (int)R.ac_n);
+        AAsset_close(a);
+        return;
+      }
+      AAsset_close(a);
+      LOGE("%s: model failed to parse, using the silhouette", id);
+    }
+  }
   MeshBuf m;
   Vec3 winC{0.03, 0.05, 0.09}, dark{0.05, 0.05, 0.06}, propC{0.55, 0.56, 0.58};
 
@@ -562,7 +710,7 @@ static void build_terrain(const Frame& f) {
       Vec3 ce = f.o + f.e * a + f.n * b;
       double la, lo;
       ecef_to_lla(ce, la, lo);
-      double h = terrain_height(la, lo);
+      double h = real_height(la, lo);
       Vec3 w = lla_to_ecef(la, lo, h);
       Vec3 l = to_local(f, w);
       int p = (j * N + i) * 4;
@@ -700,6 +848,125 @@ static void build_clouds(const Frame& f) {
   upload_obj_mesh(m.v, R.cl_vao, R.cl_vbo, R.cl_n);
 }
 
+// ---------------------------------------------------------------- world frame
+// Drain the Java-fed tile queues into GL (the GL thread owns GL objects):
+// each imagery tile becomes a texture, then its mesh — 17x17 quads at the
+// real elevation, UV-mapped — is rebuilt in the current local frame. The
+// draw itself happens in render_frame, after the terrain it replaces.
+static void world_drain(const Frame& f) {
+  // the physics and the spawn stand on the real elevation once it is here
+  if (!g_height_hook && !W.elev.empty()) g_height_hook = &real_height;
+  {   // bring the pending tiles in; the pixels ride along to upload here
+    std::lock_guard<std::mutex> lk(W.mu);
+    for (auto& p : W.pq_img) {
+      ImgTile t{ p.z, p.x, p.y };
+      glGenTextures(1, &t.tex);
+      glBindTexture(GL_TEXTURE_2D, t.tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, p.w, p.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, p.rgba.data());
+      for (auto& e : W.img) if (e.z == p.z && e.x == p.x && e.y == p.y) {
+        if (e.tex) glDeleteTextures(1, &e.tex);
+        if (e.vao) { glDeleteVertexArrays(1, &e.vao); glDeleteBuffers(1, &e.vbo); }
+        e = t; goto placed;
+      }
+      W.img.push_back(t);
+    placed:;
+    }
+    for (auto& p : W.pq_elev) {
+      for (auto& q : W.elev) if (q.z == p.z && q.x == p.x && q.y == p.y) { q.h = std::move(p.h); goto elev_done; }
+      W.elev.push_back(ElevTile{ p.z, p.x, p.y, std::move(p.h) });
+    elev_done:;
+    }
+    W.pq_img.clear();
+    W.pq_elev.clear();
+  }
+}
+
+// one tile's mesh in the local frame: 17x17 grid at the real heights, UVs
+// across the tile, flat normal (the imagery carries the shading)
+static void build_img_tile(ImgTile& t, const Frame& f) {
+  std::vector<float> v;
+  v.reserve(16 * 16 * 6 * 9);
+  Vec3 upl{ 0, 1, 0 };
+  double lat0 = tile_y_to_lat(t.z, t.y), lon0 = tile_x_to_lon(t.z, t.x);
+  double lat1 = tile_y_to_lat(t.z, t.y + 1), lon1 = tile_x_to_lon(t.z, t.x + 1);
+  if (lat1 > lat0) { double tmp = lat0; lat0 = lat1; lat1 = tmp; }   // y grows south
+  const int N = 16;
+  std::vector<Vec3> pos((N + 1) * (N + 1));
+  for (int j = 0; j <= N; j++) for (int i = 0; i <= N; i++) {
+    double la = lat0 + (lat1 - lat0) * j / N, lo = lon0 + (lon1 - lon0) * i / N;
+    pos[j * (N + 1) + i] = to_local(f, lla_to_ecef(la, lo, real_height(la, lo)));
+  }
+  for (int j = 0; j < N; j++) for (int i = 0; i < N; i++) {
+    Vec3 a = pos[j * (N + 1) + i], b = pos[j * (N + 1) + i + 1],
+         c = pos[(j + 1) * (N + 1) + i + 1], d = pos[(j + 1) * (N + 1) + i];
+    float u0 = (float) i / N, u1 = (float) (i + 1) / N;
+    float v0 = (float) j / N, v1 = (float) (j + 1) / N;
+    Vec3 white{ 1, 1, 1 };
+    for (int k = 0; k < 6; k++) {
+      Vec3 p = k < 3 ? (k == 0 ? a : k == 1 ? b : c) : (k == 3 ? a : k == 4 ? c : d);
+      float u = k < 3 ? (k == 1 ? u1 : u0) : (k == 4 ? u1 : u0);
+      float w = (k == 2 || k == 4) ? v1 : v0;
+      v.push_back((float)p.x); v.push_back((float)p.y); v.push_back((float)p.z);
+      v.push_back(0); v.push_back(1); v.push_back(0);
+      v.push_back(u); v.push_back(w); v.push_back(1);
+      (void)white;
+    }
+  }
+  // stride: pos(3) nrm(3) uv(2) — packed as 9 floats; upload raw
+  if (t.vao) { glDeleteVertexArrays(1, &t.vao); glDeleteBuffers(1, &t.vbo); }
+  glGenVertexArrays(1, &t.vao);
+  glBindVertexArray(t.vao);
+  glGenBuffers(1, &t.vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+  glBufferData(GL_ARRAY_BUFFER, v.size() * 4, v.data(), GL_DYNAMIC_DRAW);
+  glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, (void*)0);
+  glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 36, (void*)12);
+  glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 36, (void*)24);
+  glBindVertexArray(0);
+  t.n = (GLsizei)(v.size() / 9);
+}
+
+// the imagery zoom by quality preset (the desktop: 13 fine .. lower coarse)
+static int world_zoom() {
+  switch ((int)clampd(g.qs.terrain_lod, 0, 3)) {
+    case 0: return 11;
+    case 1: return 12;
+    case 2: return 12;
+    default: return 13;
+  }
+}
+
+// draw every tile that has a texture, rebuilding its mesh each frame in
+// the local frame (the world hangs together with the aircraft)
+static void world_draw(const Frame& f, const float* vp, const Vec3& eye, const Vec3& sun) {
+  if (W.img.empty()) return;
+  float idm[16]; midentity(idm);
+  glUseProgram(R.obj_p);
+  glUniformMatrix4fv(loc(R.obj_p, "uVP"), 1, GL_FALSE, vp);
+  glUniformMatrix4fv(loc(R.obj_p, "uModel"), 1, GL_FALSE, idm);
+  glUniform3f(loc(R.obj_p, "uEye"), (float)eye.x, (float)eye.y, (float)eye.z);
+  glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
+  glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
+  glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, 1);
+  glUniform1f(loc(R.obj_p, "uTex"), 1);
+  glUniform1i(loc(R.obj_p, "uSamp"), 0);
+  glActiveTexture(GL_TEXTURE0);
+  for (auto& t : W.img) {
+    if (!t.tex) continue;
+    build_img_tile(t, f);
+    if (t.n == 0) continue;
+    glBindVertexArray(t.vao);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    glDrawArrays(GL_TRIANGLES, 0, t.n);
+    glBindVertexArray(0);
+  }
+  glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 // ---------------------------------------------------------------- init
 static void init_renderer() {
   R.sky_p = prog(VS_SKY, FS_SKY);
@@ -751,6 +1018,7 @@ static void render_frame(double dt) {
   build_terrain(f);
   build_runway(f);
   build_clouds(f);
+  world_drain(f);
 
   // fps cap: the physics above ran; only the drawing below is gated
   if (qs.fps_cap > 0) {
@@ -817,6 +1085,9 @@ static void render_frame(double dt) {
     glBindVertexArray(0);
   }
 
+  // the satellite imagery over the real terrain
+  world_draw(f, vp, eye, sun);
+
   // the runway pad
   if (R.rw_n > 0) {
     float idm[16]; midentity(idm);
@@ -827,6 +1098,7 @@ static void render_frame(double dt) {
     glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
     glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
     glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, 1);
+    glUniform1f(loc(R.obj_p, "uTex"), 0);
     glBindVertexArray(R.rw_vao);
     glDrawArrays(GL_TRIANGLES, 0, R.rw_n);
     glBindVertexArray(0);
@@ -849,6 +1121,7 @@ static void render_frame(double dt) {
     glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
     glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
     glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, 1);
+    glUniform1f(loc(R.obj_p, "uTex"), 0);
     if (g.cam_mode != 1) {
       glBindVertexArray(R.ac_vao);
       glDrawArrays(GL_TRIANGLES, 0, R.ac_n);
@@ -866,6 +1139,7 @@ static void render_frame(double dt) {
     glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
     glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
     glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, g.qs.clouds == 1 ? 0.42f : 0.58f);
+    glUniform1f(loc(R.obj_p, "uTex"), 0);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
@@ -899,6 +1173,7 @@ static void render_frame(double dt) {
     glUniform3f(loc(R.obj_p, "uSun"), (float)sun.x, (float)sun.y, (float)sun.z);
     glUniform1f(loc(R.obj_p, "uTod"), (float)g.tod);
     glUniform4f(loc(R.obj_p, "uCol"), 1, 1, 1, 1);
+    glUniform1f(loc(R.obj_p, "uTex"), 0);
     glBindVertexArray(R.ac_vao);
     glDrawArrays(GL_TRIANGLES, 0, R.ac_n);
     glBindVertexArray(0);
@@ -910,6 +1185,26 @@ static void render_frame(double dt) {
 extern "C" {
 
 JNIEXPORT jboolean JNICALL Java_com_fableflight_mobile_GlBridge_nativeInit(JNIEnv*, jobject, jint acIndex) {
+  if (acIndex >= 1000) {
+    // an aircraft the hangar downloaded: its own mesh, its own numbers
+    size_t k = (size_t)(acIndex - 1000);
+    if (k >= EXT_AIRCRAFT.size()) { acIndex = 0; goto builtin; }
+    const ExtAircraft* e = &EXT_AIRCRAFT[k];
+    g.plane = Plane();
+    g.plane.spec = &e->spec; g.plane.spec_index = acIndex;
+    g.plane.fuel = e->spec.fuel_kg;
+    g.plane.gear_down = 1; g.plane.gear_pos = 1;
+    g.nearest_apt = -1; g.apt_dist = 0; g.apt_bearing = 0;
+    g.tod = 12.5; g.cam_mode = 0; g.cam_yaw = 0; g.cam_pitch = 0.25;
+    g.paused = 0; g.hud_on = 1; g.t = 0; g.frames = 0;
+    g.msg[0] = 0; g.msg_t = 0; g.vw = 0; g.vh = 0; g.wx = Metar{};
+    g.traffic.clear();
+    if (e->has_mesh) upload_obj_mesh(EXT_AIRCRAFT[k].mesh, R.ac_vao, R.ac_vbo, R.ac_n);
+    else build_aircraft_mesh(0, true);
+    LOGI("init external %s", e->name.c_str());
+    return JNI_TRUE;
+  }
+builtin:
   if (acIndex < 0 || acIndex >= N_AIRCRAFT) acIndex = 0;   // a stale pref can never crash the engine
   // reset the flight state in place (Game holds a mutex: not copyable).
   // The airport database is NOT cleared: the menu loads it before the
@@ -948,7 +1243,7 @@ JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeAction(JNIEnv*
   switch (action) {
     case 0:  // toggle gear — and the mesh carries the wheels in or out
       p.gear_down = !p.gear_down; snprintf(g.msg, sizeof g.msg, p.gear_down ? "Gear down" : "Gear up"); g.msg_t = 2;
-      build_aircraft_mesh(p.spec_index, p.gear_down != 0);
+      if (p.spec_index < 1000) build_aircraft_mesh(p.spec_index, p.gear_down != 0);
       break;
     case 1:
       p.flap_notch = min(p.flap_notch + 1, p.spec->n_flaps - 1);
@@ -1095,6 +1390,101 @@ JNIEXPORT jdoubleArray JNICALL Java_com_fableflight_mobile_GlBridge_nativeTraffi
   }
   env->SetDoubleArrayRegion(a, 0, n * 5, flat.data());
   return a;
+}
+
+// the spec an index names: builtin, or an external the hangar downloaded
+static const AcSpec* spec_at(int idx) {
+  if (idx >= 1000) {
+    size_t k = (size_t)(idx - 1000);
+    if (k < EXT_AIRCRAFT.size()) return &EXT_AIRCRAFT[k].spec;
+    return &AIRCRAFT[0];
+  }
+  if (idx < 0 || idx >= N_AIRCRAFT) return &AIRCRAFT[0];
+  return &AIRCRAFT[idx];
+}
+
+// the Android AssetManager, for the models in the APK
+JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeSetAssets(JNIEnv* env, jobject, jobject mgr) {
+  g_assets = AAssetManager_fromJava(env, mgr);
+  LOGI("asset manager set: %s", g_assets ? "ok" : "null");
+}
+
+// an imagery tile, decoded by Java (ARGB ints), queued for the GL thread
+JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeQueueImgTile(JNIEnv* env, jobject,
+    jint z, jint x, jint y, jintArray pixels, jint w, jint h) {
+  if (pixels == nullptr) return;
+  jsize n = env->GetArrayLength(pixels);
+  jint* px = env->GetIntArrayElements(pixels, nullptr);
+  std::lock_guard<std::mutex> lk(W.mu);
+  World::PendingImg p;
+  p.z = z; p.x = x; p.y = y; p.w = w; p.h = h;
+  p.rgba.resize(n * 4);
+  for (jsize k = 0; k < n; k++) {
+    jint c = px[k];
+    p.rgba[k * 4 + 0] = (uint8_t)(c >> 16);   // r
+    p.rgba[k * 4 + 1] = (uint8_t)(c >> 8);     // g
+    p.rgba[k * 4 + 2] = (uint8_t)c;            // b
+    p.rgba[k * 4 + 3] = 0xFF;                  // a
+  }
+  env->ReleaseIntArrayElements(pixels, px, JNI_ABORT);
+  W.pq_img.push_back(std::move(p));
+}
+
+// an elevation tile (terrarium PNG decoded by Java to metres), queued
+JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeQueueElevTile(JNIEnv* env, jobject,
+    jint z, jint x, jint y, jfloatArray heights, jint n) {
+  if (heights == nullptr) return;
+  jfloat* hf = env->GetFloatArrayElements(heights, nullptr);
+  std::lock_guard<std::mutex> lk(W.mu);
+  World::PendingElev p;
+  p.z = z; p.x = x; p.y = y;
+  p.h.assign(hf, hf + n);
+  env->ReleaseFloatArrayElements(heights, hf, JNI_ABORT);
+  W.pq_elev.push_back(std::move(p));
+}
+
+// an aircraft the hangar downloaded, registered to fly: its numbers and
+// its own mesh (pos, nrm, col — 36-byte stride). The spec starts from the
+// Cessna's and takes what the package's -set.xml said.
+JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeAddExternal(JNIEnv* env, jobject,
+    jstring name, jstring blurb, jdoubleArray specArr, jfloatArray mesh) {
+  ExtAircraft e;
+  const char* n = env->GetStringUTFChars(name, nullptr);
+  const char* b = env->GetStringUTFChars(blurb, nullptr);
+  e.name = n; e.blurb = b;
+  env->ReleaseStringUTFChars(name, n);
+  env->ReleaseStringUTFChars(blurb, b);
+  e.spec = AIRCRAFT[0];                       // a sane light aircraft to start
+  e.spec.name = e.name.c_str();
+  e.spec.blurb = e.blurb.c_str();
+  e.spec.id = "fgaddon";
+  jdouble* sp = env->GetDoubleArrayElements(specArr, nullptr);
+  if (sp && env->GetArrayLength(specArr) >= 4) {
+    e.spec.mass = sp[0];
+    e.spec.span = sp[1] > 1 ? sp[1] : 11;
+    e.spec.wing_area = sp[2] > 1 ? sp[2] : 16;
+    if (sp[3] > 100) {                       // it says jet thrust: a fan
+      e.spec.engine.kind = 1; e.spec.engine.n = 1;
+      e.spec.engine.thrust = sp[3]; e.spec.engine.idle = 0.2; e.spec.engine.idle_thrust = 0.03;
+    }
+    e.spec.fuel_kg = e.spec.mass * 0.25;
+    e.spec.cam_dist = e.spec.span * 1.6 + 6;
+    e.spec.q_ref = 2200.0 + e.spec.mass * 0.02;
+  }
+  if (sp) env->ReleaseDoubleArrayElements(specArr, sp, JNI_ABORT);
+  jsize mn = mesh ? env->GetArrayLength(mesh) : 0;
+  if (mn > 36) {
+    jfloat* mf = env->GetFloatArrayElements(mesh, nullptr);
+    e.mesh.assign(mf, mf + mn);
+    env->ReleaseFloatArrayElements(mesh, mf, JNI_ABORT);
+    e.has_mesh = true;
+  }
+  EXT_AIRCRAFT.push_back(std::move(e));
+  LOGI("external registered: %s (%zu)", EXT_AIRCRAFT.back().name.c_str(), EXT_AIRCRAFT.size());
+}
+
+JNIEXPORT void JNICALL Java_com_fableflight_mobile_GlBridge_nativeClearExternals(JNIEnv*, jobject) {
+  EXT_AIRCRAFT.clear();
 }
 
 }  // extern "C"

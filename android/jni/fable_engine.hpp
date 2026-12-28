@@ -79,6 +79,20 @@ static const QualitySet QSET[N_QUALITY] = {
   {1.25f, 1, 2, 2, 12, 3, 2,  0, 2, 1, 1},
 };
 
+// ---------------------------------------------------------------- externals
+// Aircraft the hangar downloads (FGAddon packages): registered at run
+// time by the Java layer, which parses the package's -set.xml for the
+// numbers and its .ac for the mesh. Spec values start from the Cessna's
+// (a sane light aircraft) and take what the package says.
+struct ExtAircraft {
+  std::string name, blurb;
+  AcSpec spec;                // a copy of the Cessna's, then overridden
+  std::vector<float> mesh;    // pos/nrm/col, 36-byte stride, body frame
+  bool has_mesh = false;
+};
+static std::vector<ExtAircraft> EXT_AIRCRAFT;
+// acIndex >= 1000 selects external (acIndex - 1000)
+
 // ---------------------------------------------------------------- world data
 struct Airport { std::string ident, iata, name, city, country; int kind; double lat, lon; double elev_m; int rwys; double longest; int paved, lighted, sched; };
 struct Navaid { std::string ident, name; char type; double lat, lon; };
@@ -220,7 +234,11 @@ static double terrain_height(double lat, double lon) {
 
 // what the wheels and the sea's surface sit on: the terrain, at sea level
 // or above
+// the height the loaded elevation tiles give (set by the renderer once the
+// world's tiles arrive; before that the procedural field stands in)
+static double (*g_height_hook)(double, double) = nullptr;
 static double ground_height(double lat, double lon) {
+  if (g_height_hook) return max(g_height_hook(lat, lon), 0.0);
   return max(terrain_height(lat, lon), 0.0);
 }
 

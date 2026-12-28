@@ -30,6 +30,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -88,6 +89,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     FrameLayout root;
     MapView map;
     EngineSound audio;
+    WorldTiles world;          // the streamed satellite world
+    Hangar hangar = new Hangar(this, net);
 
     // ---------------------------------------------------------------- career
     // The pilot: XP from missions and landings, levels, and the logbook.
@@ -199,8 +202,40 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         // the flight all read it, and nothing waited for a first flight to
         // fill it (the globe used to spin empty forever)
         loadAirports();
+        // and every aircraft the hangar downloaded before, back on the list
+        registerInstalledHangarAircraft();
 
         showMainMenu();
+    }
+
+
+    /** Re-register every FGAddon package already on disk (from a previous
+     *  session's downloads) so they fly again without the network. */
+    void registerInstalledHangarAircraft() {
+        net.execute(() -> {
+            GlBridge.clearExternals();
+            File root = hangar.root();
+            File[] pkgs = root == null ? null : root.listFiles();
+            if (pkgs == null) return;
+            for (File pkg : pkgs) {
+                if (!pkg.isDirectory()) continue;
+                try {
+                    File[] sets = hangar.findSets(pkg);
+                    if (sets.length == 0) continue;
+                    File ac = hangar.findAc(pkg);
+                    if (ac == null) continue;
+                    double[] spec = Hangar.specFromSet(sets[0]);
+                    float[] mesh = Hangar.meshFromAc(ac);
+                    String name = pkg.getName();
+                    GlBridge.addExternal(name,
+                            "Downloaded from FlightGear's collection (FGAddon).",
+                            spec, mesh);
+                    Hangar.Entry e = new Hangar.Entry();
+                    e.id = name; e.name = name; e.dir = pkg;
+                    hangar.installed.add(e);
+                } catch (Exception ignored) { }
+            }
+        });
     }
 
     // ---------------------------------------------------------------- main menu
@@ -250,6 +285,12 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         row2.addView(career);
         row2.addView(acts);
         box.addView(row2);
+
+        Button hangarBtn = menuTile("HANGAR",
+                "Aircraft downloaded from FlightGear's collection (FGAddon) — needs the network",
+                0xFFE8ECF2);
+        hangarBtn.setOnClickListener(v -> setContentView(buildHangar()));
+        box.addView(hangarBtn);
 
         Button settings = menuTile("SETTINGS", "Graphics, sound, speech", 0xFFE8ECF2);
         settings.setOnClickListener(v -> setContentView(buildSettings()));
@@ -569,6 +610,15 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         root.addView(buildActionBar());
         setContentView(root);
 
+        // the desktop game's own models, from the APK's assets
+        GlBridge.setAssets(getAssets());
+        // the streamed world: Esri imagery over terrarium elevation
+        if (world == null) {
+            world = new WorldTiles(this, net);
+            world.zoom = WORLD_ZOOM[prefs.getInt("quality", 2)];
+        }
+        world.zoom = WORLD_ZOOM[prefs.getInt("quality", 2)];
+
         // engine, wind and stall sound, synthesised from the flight state
         if (audio == null) { audio = new EngineSound(); audio.start(); }
         else audio.resume();
@@ -718,11 +768,13 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             box.addView(back);
         }
 
-        for (int i = 0; i < list.size(); i++) {
-            final int idx = i;
-            String[] a = list.get(i);
+        for (int i = 0; i < list.size() + hangar.installed.size(); i++) {
+            final boolean ext = i >= list.size();
+            final int idx = ext ? 1000 + (i - list.size()) : i;
+            String[] a = ext ? new String[]{ hangar.installed.get(i - list.size()).name,
+                    "Downloaded from FlightGear's collection (FGAddon)." } : list.get(i);
             // the desktop game's own picture of the aircraft, from its assets
-            try (java.io.InputStream in = getAssets().open("aircraft/" + AIRCRAFT_ASSETS[i])) {
+            try (java.io.InputStream in = getAssets().open("aircraft/" + AIRCRAFT_ASSETS[ext ? 0 : i])) {
                 Bitmap bm = BitmapFactory.decodeStream(in);
                 ImageView iv = new ImageView(this);
                 LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
@@ -863,8 +915,14 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             GlBridge.resize(w, h);
         }
 
+        long lastTile = 0;
         @Override public void onDrawFrame(GL10 unused) {
             long now = System.nanoTime();
+            // the world's tiles, a few times a second, in a 5-cell radius
+            if (now - lastTile > 400_000_000L && world != null) {
+                lastTile = now;
+                world.update(lat, lon, 5);
+            }
             double dt = last == 0 ? 0.016 : (now - last) / 1e9;
             last = now;
             dt = Math.min(dt, 0.05);   // clamp after a pause
@@ -1534,6 +1592,83 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     }
 
     // Settings: quality, speech, sound — the desktop's own sections.
+
+    // ---------------------------------------------------------------- FGAddon hangar
+    // FlightGear's aircraft collection, from the same feed the desktop's
+    // hangar uses: the catalog is fetched and listed; a tap downloads the
+    // package (over the phone's network), unpacks it, and it becomes
+    // flyable — the same flight model, drawn with its own .ac mesh. The
+    // downloads stay in the app's files dir: the game's space grows with
+    // every aircraft taken.
+    View buildHangar() {
+        LinearLayout box = menuPage("HANGAR", "FlightGear's aircraft collection, downloaded over the network.");
+        hangar.root().mkdirs();
+
+        Button back = menuTile("BACK", "", 0xFF76808F);
+        back.setOnClickListener(v -> showMainMenu());
+        box.addView(back);
+
+        TextView status = new TextView(this);
+        status.setText("Reading the catalog…");
+        status.setTextColor(0xFF929CAB);
+        status.setTextSize(13);
+        status.setPadding(30, 6, 30, 14);
+        box.addView(status);
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        setContentView(sc);
+
+        net.execute(() -> {
+            // installed first, then the catalog
+            java.util.List<Hangar.Entry> ins = new ArrayList<>();
+            for (Hangar.Entry e : hangar.installed) ins.add(e);
+            android.util.Log.d("FableFlight", "installed: " + ins.size());
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL(Hangar.CATALOG).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(20000);
+                c.setRequestProperty("User-Agent", "FableFlightMobile/1.5 (maxi000q)");
+                if (c.getResponseCode() == 200) {
+                    hangar.loadCatalog(new String(WorldTiles.readAll(c.getInputStream())));
+                }
+            } catch (Exception e) {
+                ui.post(() -> status.setText("The catalog is unreachable: " + e.getMessage()
+                        + ". The installed aircraft still fly."));
+            }
+            ui.post(() -> {
+                status.setText(hangar.catalog.isEmpty()
+                        ? "No catalog — offline. Only the installed aircraft are listed."
+                        : hangar.catalog.size() + " aircraft in the collection. Tap one to download it.");
+                for (Hangar.Entry e : hangar.catalog) {
+                    Button b = menuTile(e.name,
+                            e.authors + "  ·  " + e.size, 0xFFE8ECF2);
+                    b.setOnClickListener(v -> net.execute(() -> {
+                        try {
+                            hangar.install(e, what -> ui.post(() -> status.setText(what)));
+                        } catch (Exception ex) {
+                            ui.post(() -> status.setText("Download failed: " + ex.getMessage()));
+                            return;
+                        }
+                        ui.post(() -> {
+                            status.setText(e.name + " installed — it now flies from the aircraft picker.");
+                            toast(e.name + " installed");
+                        });
+                    }));
+                    list.addView(b);
+                }
+                box.addView(list, Math.min(box.getChildCount() - 2, box.getChildCount()));
+                ((ScrollView) findViewById(android.R.id.content)).fullScroll(View.FOCUS_UP);
+            });
+        });
+        box.addView(list);
+        return sc;
+    }
+
     View buildSettings() {
         LinearLayout box = menuPage("SETTINGS", "Graphics, sound, speech.");
 
@@ -1605,6 +1740,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
 
     static final double KT2 = 0.5144444;
+    // the imagery zoom by quality preset (the desktop's fine/coarse feeds)
+    static final int[] WORLD_ZOOM = { 11, 11, 12, 13 };
 
     // ---------------------------------------------------------------- engine sound
     // The flight's sound, synthesised from the state the engine reports: the

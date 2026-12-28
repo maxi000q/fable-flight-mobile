@@ -65,3 +65,20 @@ inline void glEnable(GLenum) { }
 inline void glDisable(GLenum) { }
 inline void glDepthMask(GLboolean) { }
 inline void glBlendFunc(GLenum, GLenum) { }
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_TEXTURE_WRAP_S 0x2802
+#define GL_TEXTURE_WRAP_T 0x2803
+#define GL_LINEAR 0x2601
+#define GL_CLAMP_TO_EDGE 0x812F
+#define GL_RGBA 0x1908
+#define GL_UNSIGNED_BYTE 0x1401
+#define GL_TEXTURE0 0x84C0
+inline void glGenTextures(GLsizei, GLuint* ids) { if (ids) *ids = 1; }
+inline void glDeleteTextures(GLsizei, GLuint*) { }
+inline void glBindTexture(GLenum, GLuint) { }
+inline void glTexParameteri(GLenum, GLenum, GLint) { }
+inline void glActiveTexture(GLenum) { }
+inline void glTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) { }
+inline void glUniform1i(GLint, GLint) { }
